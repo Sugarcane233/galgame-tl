@@ -230,4 +230,29 @@ def _parse_array(text: str) -> list[str] | None:
         return None
     if not isinstance(arr, list):
         return None
-    return [("" if x is None else str(x)) for x in arr]
+    return [_flatten(x) for x in arr]
+
+
+def _flatten(x) -> str:
+    """把数组元素压成字符串。
+
+    bolt-e4b 时不时不按「纯字符串数组」回，而是回 [{"translation": "…"}]。
+    直接 str(x) 会把 `{'translation': '…'}` 这整段写进游戏（实测 5/5 全中）。
+    这里把常见包装键拆开；认不出的 dict 退化成第一个字符串值。
+    """
+    if x is None:
+        return ""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, dict):
+        for k in ("translation", "译文", "text", "output", "result", "content"):
+            v = x.get(k)
+            if isinstance(v, str):
+                return v
+        for v in x.values():
+            if isinstance(v, str):
+                return v
+        return ""
+    if isinstance(x, list):
+        return "\n".join(_flatten(i) for i in x)
+    return str(x)
