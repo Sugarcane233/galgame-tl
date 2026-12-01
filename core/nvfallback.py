@@ -31,13 +31,37 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 BASE = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+
+# NVIDIA 免费额度对并发极敏感：4 个线程同时打过来直接 429。
+# 实测串行 + 每批之间留 1.5 秒，成功率接近 100%；并发反而一直是 429。
+# bolt-e4b 单批 6.4 秒（ultra 88 秒），并发 3 路也不撞 429 —— 串行
+# 上限太低，300 句混合样本里脏句一多就把线程池堵死。
+_NV_GATE = threading.Semaphore(3)
+_NV_MIN_GAP = 0.4
+_NV_LAST = [0.0]
+_NV_GATE_LOCK = threading.Lock()
+
+# 默认模型为什么是 bolt-e4b 而不是 ultra-550b
+# ------------------------------------------------
+# 两个都能翻 R18（bolt 4B、ultra 550B），质量都在可接受线上，但速度差 14 倍：
+#   20 句脏句：ultra 88.2s / bolt 6.4s
+# 兜底路径是整个流程的瓶颈（干净句 25 句/秒，一落到兜底就掉到 0.5 句/秒），
+# 所以默认用 bolt。ultra 留在 FALLBACK_MODELS 里当备胎：bolt 挂了或译文
+# 明显变差时手动指定 --nv-model 切回来。
+DEFAULT_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+# 兜底时的模型候选序：先省时间的，再要质量的。
+FALLBACK_MODELS = (
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+)
 # 备选（速度更快但译文里会留英文原文，实测 lightning 把 cock/pussy 原样保留）
 ALT_MODELS = [
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -145,13 +169,31 @@ def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
         "Content-Type": "application/json",
         "Accept": "application/json",
     })
-    try:
-        raw = urllib.request.urlopen(req, timeout=timeout).read()
-    except urllib.error.HTTPError as e:
-        detail = e.read()[:300].decode("utf-8", "replace")
-        return NVResult(False, [], f"HTTP {e.code}: {detail}")
-    except Exception as e:
-        return NVResult(False, [], str(e)[:200])
+    # 串行 + 节流：免费额度并发一高就 429，退避重试比并发更快。
+    with _NV_GATE:
+        with _NV_GATE_LOCK:
+            wait = _NV_MIN_GAP - (time.time() - _NV_LAST[0])
+        if wait > 0:
+            time.sleep(wait)
+        raw, err = None, ""
+        for attempt in range(4):
+            try:
+                raw = urllib.request.urlopen(req, timeout=timeout).read()
+                err = ""
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read()[:300].decode("utf-8", "replace")
+                err = f"HTTP {e.code}: {detail}"
+                if e.code != 429 and e.code < 500:
+                    break
+                time.sleep(2.0 * (attempt + 1))
+            except Exception as e:
+                err = str(e)[:200]
+                time.sleep(1.5 * (attempt + 1))
+        with _NV_GATE_LOCK:
+            _NV_LAST[0] = time.time()
+    if raw is None:
+        return NVResult(False, [], err)
     try:
         data = json.loads(raw)
     except Exception as e:

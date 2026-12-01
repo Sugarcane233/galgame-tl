@@ -379,6 +379,24 @@ class Backend:
             log(f"额度探测：{self.describe_routing()}")
         return self.current_model()
 
+    def chat_model(self, system: str, user: str, model: str,
+                   temperature: Optional[float] = None) -> str:
+        """用指定模型发一次请求（不参与降级链），供「被拒后换模型重试」用。
+
+        内容审核是**按模型**判的：实测 deepseek 拒掉的露骨但无脏词的批，
+        glm-5.3-flash / kimi-k3-1 能过。所以整批被拒时先横向换模型，
+        而不是立刻拆小批（拆小批会让 20 句变成 5 次请求，慢 5 倍）。
+        """
+        if not self.use_wb():
+            return self.chat(system, user, temperature)
+        from . import wbdirect
+        msgs = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+        return wbdirect.chat(self._wb_account(), model, msgs,
+                             max_tokens=self.max_tokens,
+                             temperature=self.temperature if temperature is None else temperature,
+                             timeout=self.timeout)
+
     def chat(self, system: str, user: str, temperature: Optional[float] = None) -> str:
         if self.use_wb():
             from . import wbdirect
@@ -548,6 +566,18 @@ def unmask_glossary(s: str, gstore: dict[str, str]) -> str:
 # 原样带回，回填时按序号归位，不依赖数组顺序。用 ⟦S n ⟧ 而不用纯数字 ⟦n⟧，
 # 是因为 protect() 已经用 ⟦0⟧⟦1⟧ 当引擎控制码占位符，两者不能撞。
 _SEQ_RX = re.compile(rf"⟦S(\d+)[{_PH_CLOSE}]")
+
+# 内容审核的连带伤害：一批 20 句里只要有一句含直白性词，WorkBuddy 会整批
+# 打回（42 字固定拒绝语），一句都拿不到。实测这个游戏 7.4% 的句子含这类词，
+# 批 20 → 79% 的批被连坐，全部掉进 NVIDIA（单批 88 秒），速度从 25 句/秒
+# 掉到 0.7 句/秒。所以先把这类句子挑出来直接送 NVIDIA，别让它污染干净的批。
+_NSFW_RX = re.compile(
+    r"\b(fuck|fucked|fucking|fucker|cock|cocks|pussy|pussies|cum|cumming|"
+    r"sperm|penis|vagina|clit|clits|nipple|nipples|boobs?|tits|titties|"
+    r"orgasm|orgasms|orgasmic|sexual|intercourse|masturbat\w*|horny|aroused|"
+    r"naked|nude|slut|sluts|whore|whores|anal|anus|butt|butts|ass|asses|"
+    r"lewd|moan|moans|moaning|thrust|thrusting|stroke|stroking|"
+    r"crotch|groin|erection|erect|penetrat\w*|climax)\b", re.I)
 
 
 def _seq_wrap(texts: list[str]) -> list[str]:
@@ -801,6 +831,7 @@ class Translator:
         done_map: dict[str, str] = {}
         last_err = ""
         rounds = 0
+        tried_alt = False
 
         for attempt in range(self.max_escalate):
             if not remaining:
@@ -859,6 +890,56 @@ class Translator:
                 if looks_like_refusal(raw, remaining[0]):
                     with self._lock:
                         self.stats["refused"] += 1
+                    # 整批被内容审核打回（不是"少了几条"，是一句都没给）。
+                    # 这是**连坐**：一批 20 句里只要有 1 句露骨台词，模型
+                    # 就整批回「抱歉，系统检测到…」，其余 19 条正常句子陪葬。
+                    #
+                    # 实测（Nano-control，敏感句占 7.1%）：批大小 20 时
+                    # 77% 的批会被整批打回。旧逻辑要在这里耗掉 3 轮加强语境
+                    # + 二分 + 最多 24 次逐句重试，一批拖几分钟，日志上只看到
+                    # 「只返回 0/20 条」——完全看不出是审核导致的连坐。
+                    #
+                    # 一旦确认是整批拒绝，立刻降到小批（而不是先重试三轮），
+                    # 把 20 句拆成 4 句一组：同样 7.1% 的比例，整批被拒概率
+                    # 从 77% 掉到 26%，而且只有真正含敏感句的那几组被拒。
+                    # 换模型比拆小批便宜：拆 20 句要 5 次请求，换模型只要 1 次，
+                    # 而且 glm/kimi 对「露骨但没脏词」的台词本来就宽容。
+                    if attempt == 0 and not tried_alt:
+                        tried_alt = True
+                        for alt in ("glm-5.3-flash", "kimi-k3-1"):
+                            try:
+                                raw2 = self.backend.chat_model(system, user, alt)
+                            except Exception:
+                                continue
+                            if looks_like_refusal(raw2, remaining[0]):
+                                continue
+                            try:
+                                outs2 = _extract_json_array(raw2)
+                            except Exception:
+                                continue
+                            fixed2 = self._repair_length(outs2, len(enc))
+                            if fixed2 is None:
+                                continue
+                            self.log(f"  主模型被拒，改由 {alt} 译出 {len(remaining)} 句")
+                            for s_, g_, (st_, gt_) in zip(remaining, fixed2, per_line):
+                                if not g_:
+                                    continue
+                                t2 = unmask_glossary(restore(g_, st_), gt_).strip()
+                                if t2:
+                                    done_map[s_] = t2
+                            remaining = [s_ for s_ in remaining if s_ not in done_map]
+                            last_err = f"{alt} 接手"
+                            break
+                        if remaining and len(remaining) < len(srcs):
+                            continue
+                    if len(remaining) > 1 and attempt == 0:
+                        small = self._split_translate(remaining, ctx)
+                        for s_, d_ in small:
+                            if d_:
+                                done_map[s_] = d_
+                        remaining = [s_ for s_ in remaining if s_ not in done_map]
+                        last_err = "整批被审核打回，已改小批重发"
+                        continue
                 continue
 
             fixed = self._repair_length(outs, len(enc))
@@ -992,6 +1073,24 @@ class Translator:
         return BatchResult(pairs=pairs, deferred=deferred,
                            error=last_err if deferred else "", attempts=rounds)
 
+    def _nv_only(self, srcs: list[str], ctx: dict) -> BatchResult:
+        """只走 NVIDIA 的一批（预分流出来的脏句）。
+
+        包装成 BatchResult 是为了和 translate_batch 的回收逻辑一致：
+        缓存逐条落、统计逐条加、失败进 deferred。
+        """
+        pairs = self._translate_nv(srcs, ctx)
+        pairs = [(s, d) for s, d in pairs]
+        ok = [(s, d) for s, d in pairs if d]
+        bad = [s for s, d in pairs if not d]
+        with self._lock:
+            for src, dst in ok:
+                self.cache[src] = dst
+            self.stats["translated"] += len(ok)
+            self.stats["deferred"] += len(bad)
+        return BatchResult(pairs=pairs, deferred=bad,
+                           error="" if not bad else "NVIDIA 未返回", attempts=1)
+
     def _translate_nv(self, srcs: list[str], ctx: dict) -> list[tuple[str, str]]:
         """NVIDIA Nemotron 兜底。
 
@@ -1010,19 +1109,24 @@ class Translator:
             t, gt = mask_glossary(t, self.glossary)
             enc.append(t)
             per_line.append((st, gt))
-        try:
-            res = nv.chat(_seq_wrap(enc), ctx=ctx,
-                          model=self.nv_model or nv.DEFAULT_MODEL,
-                          key=self.nv_key)
-        except Exception as e:
+        models = ([self.nv_model] if self.nv_model
+                  else list(getattr(nv, "FALLBACK_MODELS", (nv.DEFAULT_MODEL,))))
+        res, err = None, ""
+        for _m in models:
+            try:
+                res = nv.chat(_seq_wrap(enc), ctx=ctx, model=_m, key=self.nv_key)
+            except Exception as e:
+                err = str(e)[:100]
+                continue
+            if res.ok and res.lines:
+                break
+            err = res.error[:100]
+            self.log(f"  [NVIDIA] {_m} 没拿到译文: {err}")
+        try_ok = res is not None and res.ok and res.lines
+        if not try_ok:
             with self._lock:
                 self.stats["nv_failed"] += len(srcs)
-            self.log(f"  [NVIDIA] 请求异常: {str(e)[:100]}")
-            return [(s, "") for s in srcs]
-        if not res.ok or not res.lines:
-            with self._lock:
-                self.stats["nv_failed"] += len(srcs)
-            self.log(f"  [NVIDIA] 没拿到译文: {res.error[:100]}")
+            self.log(f"  [NVIDIA] 全部兜底模型都失败: {err[:100]}")
             return [(s, "") for s in srcs]
         outs = res.lines[:len(enc)]
         with self._lock:
@@ -1158,6 +1262,80 @@ class Translator:
                 return text
         return ""
 
+    def _split_translate(self, srcs: list[str], ctx: dict,
+                         chunk: int = 4, rounds: int = 2) -> list[tuple[str, str]]:
+        """把一批整批被审核打回的句子，切成小批重发。
+
+        为什么是「批量拒绝 → 立刻拆小」而不是「重试三轮」：
+        上游审核是**按请求连坐**的 —— 20 句里只要 1 句露骨，整批都不给。
+        重试三轮拿到的还是同一句拒绝语，纯浪费额度；拆小之后每次只赌
+        「这 4 句里有没有敏感内容」，被拒的只是那几组，其余照常返回。
+
+        实测（Nano-control，敏感句占唯一句 7.1%）：
+          批 20 → 整批被拒 77%；批 4 → 26%；批 1 → 7%
+        所以先拆 4，剩下的再拆 1（逐句），两轮下来正常句子基本都能救回。
+
+        返回 [(原文, 译文)]，翻不出的条目译文是空串。
+        """
+        out: dict[str, str] = {}
+        pending = [s for s in srcs if s]
+        for size in (chunk, 1):
+            if not pending:
+                break
+            groups = [pending[i:i + size] for i in range(0, len(pending), size)]
+            for g in groups:
+                if len(g) == 1:
+                    got = self._translate_one(g[0], ctx)
+                    if got:
+                        out[g[0]] = got
+                        continue
+                enc, per_line = [], []
+                for s_ in g:
+                    t, st = protect(s_)
+                    t, gt = mask_glossary(t, self.glossary)
+                    enc.append(t)
+                    per_line.append((st, gt))
+                user = USER_TMPL_CTX.format(
+                    label=ctx.get("label") or "(无)",
+                    before=ctx.get("before") or "(无)",
+                    after=ctx.get("after") or "(无)",
+                    n=len(enc),
+                    payload=json.dumps(_seq_wrap(enc), ensure_ascii=False),
+                )
+                try:
+                    raw = self.backend.chat(SYSTEM_BASE, user)
+                except Exception as e:
+                    if _is_rate_limited(e):
+                        with self._lock:
+                            self.stats["rate_limited"] += 1
+                        time.sleep(self._rate_wait())
+                    continue
+                if looks_like_refusal(raw, g[0]):
+                    with self._lock:
+                        self.stats["refused"] += 1
+                    continue
+                try:
+                    outs = _extract_json_array(raw)
+                except Exception:
+                    continue
+                if len(outs) != len(enc):
+                    if len(outs) > len(enc):
+                        outs = outs[:len(enc)]
+                    else:
+                        continue
+                dst_seq, n_tagged = _decode_seq(outs, len(g))
+                src_outs = dst_seq if n_tagged else outs
+                for src, got, (st, gt) in zip(g, src_outs, per_line):
+                    if not got or looks_like_refusal(got, src):
+                        continue
+                    text = unmask_glossary(restore(got, st), gt).strip()
+                    if text:
+                        out[src] = text
+            pending = [s for s in pending if s not in out]
+            if len(pending) <= 1:
+                break
+        return [(s, out.get(s, "")) for s in srcs]
+
     def _translate_half(self, srcs: list[str], ctx: dict, level: int) -> list[tuple[str, str]]:
         """把一小段单独送翻，用于数量不符时的二分重试。
 
@@ -1270,13 +1448,45 @@ class Translator:
         total = len(todo)
         done = 0
         failed_all: list[str] = []
-        batches = [(todo[i:i + self.batch_size], ctx_of.get(todo[i], {}))
-                   for i in range(0, total, self.batch_size)]
+
+        # 预分流：含直白性词的句子单独攒成一批直接送 NVIDIA。
+        # 它们混在干净批里会被内容审核连坐（一批 20 句只要 1 句脏就整批
+        # 打回），实测把 79% 的批拖进 88 秒/批的兜底路径。挑出来之后
+        # 干净批能跑满速，脏句本来也只能走 NVIDIA，没有额外代价。
+        hot: list[str] = []
+        cool: list[str] = []
+        for s in todo:
+            (hot if (_NSFW_RX.search(s) and self.nv_fallback) else cool).append(s)
+        if hot:
+            self.log(f"其中 {len(hot)} 句含直白性词，直接走 NVIDIA 兜底"
+                     f"（约 {100 * len(hot) / total:.1f}%）")
+
+        # 三元组第三个元素标记「这批是脏句，直接走 NVIDIA」
+        batches = [(cool[i:i + self.batch_size],
+                    ctx_of.get(cool[i], {}), False)
+                   for i in range(0, len(cool), self.batch_size)]
+        # 脏句按「总字符数」分批而不是固定条数：bolt-e4b 是 4B 小模型，
+        # 20 条长台词会让它的 JSON 数组输出到一半被截断（解析失败 → 退回
+        # 88 秒/批的 ultra，整条链路就废了）。按 600 字符切，短句自然多装、
+        # 长句自然少装，不会再撞截断。
+        limit = 600
+        chunks, cur, cur_len = [], [], 0
+        for s_ in hot:
+            if cur and cur_len + len(s_) > limit:
+                chunks.append(cur)
+                cur, cur_len = [], 0
+            cur.append(s_)
+            cur_len += len(s_)
+        if cur:
+            chunks.append(cur)
+        batches += [(c, ctx_of.get(c[0], {}), True) for c in chunks]
 
         def run_one(item):
-            batch, ctx = item
+            batch, ctx, is_hot = item
             if stop_flag is not None and stop_flag.is_set():
                 return None
+            if is_hot:
+                return self._nv_only(batch, ctx)
             return self.translate_batch(batch, ctx)
 
         # 并发翻译：结果按完成顺序回收，缓存每条落一次，
