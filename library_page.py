@@ -160,6 +160,17 @@ class GameRow(QFrame):
         b_ren.clicked.connect(self.on_rename)
         bar.addWidget(b_ren)
 
+        # 单独一个「删快捷方式」入口。删除对话框里那一栏是连带删除，
+        # 但用户常有「只想清掉启动入口、游戏和缓存都留着」的需求；
+        # 而且游戏目录被手动删掉之后，只剩这一条路能收拾孤儿图标。
+        if status.shortcut_path:
+            b_unc = QPushButton("删快捷方式")
+            b_unc.setObjectName("ghost")
+            b_unc.setIcon(icon("trash", ui_theme.TEXT_DIM, 16))
+            b_unc.setToolTip(f"只删应用抽屉里的启动入口与图标：{status.shortcut_path}")
+            b_unc.clicked.connect(self.on_remove_shortcut)
+            bar.addWidget(b_unc)
+
         bar.addStretch(1)
 
         b_del = QPushButton("删除")
@@ -259,6 +270,39 @@ class GameRow(QFrame):
         self.entry.title = name.strip()
         lib.save(self.page.entries)
         self.page.log(f"[库] 改名 → {self.entry.title}")
+        self.page.refresh()
+
+    def on_remove_shortcut(self):
+        """只删启动入口与图标，游戏本体、缓存、库记录都不动。"""
+        files = lib.shortcut_files(self.entry.title or self.entry.root.name,
+                                   self.entry.root)
+        live = [p for p in files if p.exists()]
+        if not live:
+            self.page.toast("没找到快捷方式")
+            self.page.refresh()
+            return
+        names = "\n".join(f"  {p}" for p in live[:6])
+        more = "" if len(live) <= 6 else f"\n  ……还有 {len(live) - 6} 项"
+        ans = QMessageBox.question(
+            self.page.win, "删除快捷方式",
+            f"只删下面这些启动入口和图标，游戏本体和汉化缓存都不动：\n\n{names}{more}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        done = 0
+        errs: list[str] = []
+        for p in live:
+            ok, err = lib._safe_rm(p)
+            if ok:
+                done += 1
+                self.page.log(f"[快捷方式] ✓ {p}")
+            else:
+                errs.append(f"{p}: {err}")
+                self.page.log(f"[快捷方式] ✗ {p} —— {err}")
+        if errs:
+            QMessageBox.warning(self.page.win, "没删干净",
+                                "以下项目没删掉：\n\n" + "\n".join(errs[:8]))
+        self.page.toast(f"已删除 {done} 项快捷方式")
         self.page.refresh()
 
     def on_make_shortcut(self):
@@ -361,6 +405,12 @@ class DeleteDialog(QDialog):
             checked=True)
         self.chk_desk = self._check(
             lay, "桌面上的旧副本", [str(p) for p in desk], checked=True)
+
+        if self.plan.stale:
+            note = QLabel("游戏目录已经不存在了，这里只能清理它在系统里留下的启动入口和图标。")
+            note.setObjectName("infobox")
+            note.setWordWrap(True)
+            lay.insertWidget(1, note)
 
         for chk, paths in ((self.chk_game, self.plan.game_paths),
                            (self.chk_cache, self.plan.cache_paths),

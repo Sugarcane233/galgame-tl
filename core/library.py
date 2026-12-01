@@ -308,12 +308,99 @@ def _dir_size(p: Path, budget: int = 4000) -> int:
     return total
 
 
+def _desktop_of(p: Path) -> dict:
+    """把 .desktop 文件解析成 {键: 值}（只认 [Desktop Entry] 段）。"""
+    out: dict[str, str] = {}
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return out
+    in_main = False
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_main = (s == "[Desktop Entry]")
+            continue
+        if not in_main or not s or s.startswith("#") or "=" not in s:
+            continue
+        k, _, v = s.partition("=")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _owns(desktop: dict, root: Path) -> bool:
+    """这个 .desktop 是不是启动 `root` 这个游戏的。
+
+    判据按可靠性排序，任一命中就算：
+      1. `Path=` 等于游戏目录（本体字段，最可靠）
+      2. `Exec=` 的某一个参数落在游戏目录里
+      3. `Icon=` 指向 galgame-tl 为这个目录生成的图标目录
+
+    为什么不能用 slug 哈希当唯一判据：用户改过库里的标题之后，slug
+    会按新标题重算，旧文件的哈希尾巴就对不上了（实测 Harem 那条：
+    desktop 叫 `HaremInAnotherWorld-07630db0`，而按目录名算出来的是
+    `Harem-in-Another-World-v1.08-PC-745a01f0`，一个都匹配不上）。
+    """
+    try:
+        real = root.resolve()
+    except Exception:
+        real = root
+
+    p = desktop.get("Path", "")
+    if p:
+        try:
+            if Path(p).resolve() == real or Path(p).resolve().is_relative_to(real):
+                return True
+        except Exception:
+            pass
+
+    ex = desktop.get("Exec", "")
+    if ex:
+        import shlex
+        try:
+            parts = shlex.split(ex)
+        except Exception:
+            parts = ex.split()
+        for a in parts:
+            if not a or not a.startswith("/"):
+                continue
+            try:
+                ap = Path(a).resolve()
+            except Exception:
+                continue
+            if ap == real or ap.is_relative_to(real):
+                return True
+
+    ic = desktop.get("Icon", "")
+    if ic:
+        try:
+            ip = Path(ic).resolve()
+            if (ip.parent.parent.name == "galgame-tl-icons"
+                    and ip.parent.name.startswith(_slug_head(root))):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _slug_head(root: Path) -> str:
+    """图标目录名的前缀部分（`<目录名>-`），用来粗筛 galgame-tl 生成的图标。"""
+    from . import shortcut as sc
+    name = sc._SAFE_NAME.sub("-", root.name).strip("-")[:48] or "galgame"
+    return name
+
+
 def shortcut_files(title: str, root: Path) -> list[Path]:
     """这个游戏可能对应的快捷方式文件与图标目录。
 
-    不能只按「当前算出来的 slug」找：用户可能改过标题、或者早先版本
-    用的 slug 规则不一样。所以 applications 目录里所有 slug 带的
-    路径哈希对得上的都算命中，宁可多删也不留下孤儿图标。
+    两条互补的线索，取并集：
+      a) 按当前 slug 算出来的路径（快，覆盖「没改过标题」的常态）
+      b) 扫 applications / 桌面目录，按 `.desktop` 里的 `Path=` `Exec=`
+         反查归属（慢一点，但改过标题、换过游戏目录名也能认出来）
+
+    只做 a 会漏：改过标题后 slug 重算，旧文件哈希尾巴对不上（实测
+    Harem 那条就漏了）。只做 b 也有风险：`.desktop` 被手工改坏时读不
+    出 Path，所以两条都要走。
     """
     from . import shortcut as sc
 
@@ -326,19 +413,48 @@ def shortcut_files(title: str, root: Path) -> list[Path]:
     for d in sc._desktop_dirs():
         out.append(d / f"{slug}.desktop")
 
-    # 兜底：换个标题重算过的 slug 也一并收进来
+    # 兜底 1：换个标题重算过的 slug（哈希尾巴还对得上）
     tail = slug.rsplit("-", 1)[-1]
+    found: list[Path] = []
     try:
-        for p in app_dir.glob(f"*.desktop"):
-            if p.name.endswith(f"-{tail}.desktop") and p not in out:
-                out.append(p)
+        for p in app_dir.glob("*.desktop"):
+            if p.name.endswith(f"-{tail}.desktop"):
+                found.append(p)
         icons = app_dir / "galgame-tl-icons"
         if icons.is_dir():
             for p in icons.glob(f"*-{tail}"):
-                if p not in out:
-                    out.append(p)
+                found.append(p)
     except Exception:
         pass
+
+    # 兜底 2：按 .desktop 内容反查归属（标题、目录名都改过也认得出）
+    scan_dirs = [app_dir] + list(sc._desktop_dirs())
+    for d in scan_dirs:
+        try:
+            cands = list(d.glob("*.desktop"))
+        except Exception:
+            continue
+        for p in cands:
+            if p in found or p in out:
+                continue
+            meta = _desktop_of(p)
+            if not meta:
+                continue
+            if _owns(meta, root):
+                found.append(p)
+                # 连带它引用的图标目录
+                ic = meta.get("Icon", "")
+                if ic:
+                    try:
+                        ip = Path(ic)
+                        if ip.parent.parent.name == "galgame-tl-icons":
+                            found.append(ip.parent)
+                    except Exception:
+                        pass
+
+    for p in found:
+        if p not in out:
+            out.append(p)
     return out
 
 
@@ -348,6 +464,16 @@ def probe(entry: GameEntry, log: Optional[Callable[[str], None]] = None) -> Game
     root = entry.root
     if not root.is_dir():
         st.notes.append("目录已被删除或移动")
+        # 目录没了，但启动入口常常还留在应用抽屉里（它就是靠绝对路径
+        # 指过去的，不会跟着目录一起消失）。不在这里一并探出来的话，
+        # 界面会以为「没有快捷方式」，用户就再也没有删除入口了。
+        try:
+            for p in shortcut_files(entry.title or root.name, root):
+                if p.is_file() and p.suffix == ".desktop":
+                    st.shortcut_path = str(p)
+                    break
+        except Exception:
+            pass
         return st
     st.exists = True
 
@@ -478,6 +604,7 @@ class DeletePlan:
     game_bytes: int = 0
     cache_bytes: int = 0
     blocked: str = ""            # 非空 = 拒绝执行的原因
+    stale: bool = False          # 游戏目录已不存在，只剩残留在外面的东西
 
     @property
     def ok(self) -> bool:
@@ -524,8 +651,23 @@ def plan_delete(entry: GameEntry, log: Optional[Callable[[str], None]] = None) -
     if len(real.parts) < 3:
         plan.blocked = f"路径太浅，不像游戏目录: {real}"
         return plan
+
+    title = entry.title or real.name
+    # 目录已经没了不等于「什么都删不了」：快捷方式、图标目录、桌面副本
+    # 都是**挂在游戏目录之外**的孤儿，恰恰是最该被清掉的东西。
+    # 旧代码在这里直接 blocked 返回，于是用户在库页点删除只会看到
+    # 「目录不存在」，快捷方式永远删不掉（实测 Harem 那条就卡死在这）。
     if not real.is_dir():
-        plan.blocked = "目录不存在（可能已经删过了）"
+        plan.stale = True
+        for p in shortcut_files(title, real):
+            try:
+                if p.exists():
+                    plan.shortcut_paths.append(str(p))
+                    log(f"[删除] 快捷方式 {p}")
+            except OSError:
+                continue
+        if not plan.shortcut_paths:
+            plan.blocked = "目录不存在，也没有找到残留的快捷方式"
         return plan
 
     plan.game_paths = [str(real)]
@@ -549,7 +691,6 @@ def plan_delete(entry: GameEntry, log: Optional[Callable[[str], None]] = None) -
         plan.cache_paths.append(str(dr))
         plan.cache_bytes += _dir_size(d)
 
-    title = entry.title or real.name
     for p in shortcut_files(title, real):
         if p.exists():
             plan.shortcut_paths.append(str(p))
