@@ -1114,6 +1114,25 @@ class RPGMakerAdapter(EngineAdapter):
                         "kind": "string", "file": "Quests.txt", "who": ""})
         return out
 
+    @staticmethod
+    def _quest_line_kind(lines: list[str], ln: int) -> str:
+        """这个行号在当前 quest 块里是第几个内容行。
+
+        返回 `"obj"`（objectives，第 1 行）、`"res"`（resolutions，第 2 行）
+        或 `"desc"`。往上找到最近的 `<quest` 头行，数中间跳过了几个空行
+        之外的内容行 —— 但 Quests.txt 常把这两行连写、中间不空行，所以
+        直接数「非空且不以 < 开头的行」。
+        """
+        cnt = 0
+        for i in range(ln - 1, -1, -1):
+            t = lines[i].strip()
+            if not t:
+                continue
+            if t.startswith("<"):
+                break
+            cnt += 1
+        return {0: "obj", 1: "res"}.get(cnt, "desc")
+
     def _apply_quests(self, ddir: Path, items: list[dict], log) -> int:
         """把译文按行号写回 Quests.txt。
 
@@ -1157,8 +1176,26 @@ class RPGMakerAdapter(EngineAdapter):
                 indent = raw_line[:len(raw_line) - len(raw_line.lstrip())]
                 lines[ln] = f"{indent}<quest {m.group(1)}:{dst}{suffix}"
             else:
+                # 译文里绝不能有换行 —— Quests.txt 是**按行**解析的
+                # （`string.split("\n")` 后第 N 行就是第 N 段），多一个
+                # 换行就整份文件错位（实测 381 行涨到 417 行，后续任务
+                # 全部对不上）。模型很爱把逗号分隔的 objectives 翻成换行，
+                # 所以这里按行类型还原分隔符：
+                #   第 1、2 个内容行 = objectives / resolutions（逗号分隔）
+                #   其余 = 描述（多行纯文本，本应一句一行）
+                kind = self._quest_line_kind(lines, ln)
+                sep = "," if kind in ("obj", "res") else " "
+                fixed = re.sub(r"\s*\r?\n\s*", sep, dst).strip()
+                if kind in ("obj", "res"):
+                    # objectives / resolutions 用 `|` 表示**同一段内换行**。
+                    # 模型常把「逗号」也翻成换行，我们刚把换行折回逗号，
+                    # 于是 `...something |` + 换行 + `on the ground` 会变成
+                    # `...something |,on the ground` —— `|` 后面空一段，
+                    # 游戏里就是一个空行。把这种「| 紧跟分隔符」的残壳清掉。
+                    fixed = re.sub(r"\|\s*(?=[,，])", "", fixed)
+                    fixed = re.sub(r"(?<=[,，])\s*\|", "", fixed)
                 trail = "\r" if lines[ln].endswith("\r") else ""
-                lines[ln] = dst + trail
+                lines[ln] = fixed + trail
             n += 1
         (ddir / "Quests.txt").write_text("\n".join(lines), encoding="utf-8")
         log(f"  Quests.txt 回填 {n} 行")

@@ -403,6 +403,32 @@ class Pipeline:
         elif added:
             self.log("[术语] 只在本次生效，没落盘（可在界面上点「保存术语表」）")
 
+    def engine_root(self) -> Path:
+        """引擎真正所在的那一层。
+
+        为什么不能用 det.root
+        ---------------------
+        det.root 是「用户拖进来的那层」。发行包常常多套一层：
+
+            Nano-control Plus v23 hotfixes/        ← 用户可能拖这层
+                Nano-control Plus v23/             ← 引擎真正在这一层
+                    data/  js/  Game.exe
+
+        拖外层和拖内层都能识别成功，但 det.root 差一级 ——
+        缓存文件名（`<root.name>.cache.json`）和 `_galgame_tl/` 的位置
+        都跟着变，于是同一份游戏在主人眼里「又从 0 条开始翻了」，
+        白烧几万条的额度（实测 43537 条重跑）。
+
+        引擎根是确定的：data 目录的上一级。拿不到才退回 det.root。
+        """
+        d = self.det
+        if d is None:
+            return Path(self.opts.target)
+        dd = getattr(d, "data_dir", None)
+        if dd:
+            return Path(dd).parent
+        return Path(d.root)
+
     def _out_dir(self) -> Path:
         """输出目录。显式指定优先，否则用游戏目录旁边的 _galgame_tl/。
 
@@ -413,7 +439,7 @@ class Pipeline:
         """
         if self.opts.out_dir:
             return Path(self.opts.out_dir)
-        parent = self.det.root.parent
+        parent = self.engine_root().parent
         if parent.name == "_galgame_tl":
             return parent
         return parent / "_galgame_tl"
@@ -421,7 +447,8 @@ class Pipeline:
     def _step_translate(self):
         out_dir = self._out_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_path = str(out_dir / f"{self.det.root.name}.cache.json")
+        # 缓存名也用引擎根：拖外层 / 拖内层必须落到同一个文件
+        self.cache_path = str(out_dir / f"{self.engine_root().name}.cache.json")
 
         tr = Translator(
             backend=self.opts.backend,
@@ -634,7 +661,8 @@ class Pipeline:
     def _dump_json(self):
         out_dir = self._out_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
-        p = out_dir / f"{self.det.root.name}.text.json"
+        # 名字也用引擎根，和缓存保持一致
+        p = out_dir / f"{self.engine_root().name}.text.json"
         payload = {
             "meta": {
                 "root": str(self.det.root),
