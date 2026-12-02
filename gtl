@@ -19,12 +19,37 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-# 如果不在项目 venv 里跑（系统 python 缺 UnityPy 等），自动切到 venv 的 python 重执行
-_VENV_PY = HERE / ".venv" / "bin" / "python"
-if (_VENV_PY.exists() and not sys.executable.startswith(str(HERE / ".venv"))
-        and not os.environ.get("GTL_REEXEC")):
-    os.environ["GTL_REEXEC"] = "1"
-    os.execv(str(_VENV_PY), [str(_VENV_PY), str(Path(__file__).resolve())] + sys.argv[1:])
+# 如果不在项目 venv 里跑（系统 python 缺 UnityPy 等），自动切到 venv 的 python 重执行。
+#
+# P2-9 三处脆弱点已处理：
+#   ① 环境变量是全局开关，外部一旦预设 GTL_REEXEC 就完全跳过切换 → 改用
+#      不会和外部冲突的内部标记，并且标记里带上解释器路径，换解释器还能再切。
+#   ② .venv/bin/python 存在但不可执行（venv 损坏 / 跨机器拷贝 / shebang 指向
+#      不存在的解释器）时 os.execv 会抛 OSError，以前没有 try，连只跑 detect
+#      也直接崩 → 先 os.access(X_OK) 检查，execv 再包一层 OSError 回退。
+#   ③ startswith(str(HERE/".venv")) 是裸字符串前缀判断，`/path/.venv-old/bin/python`
+#      会被误判成「已在 venv 里」→ 用 Path.resolve() + is_relative_to()。
+_VENV = (HERE / ".venv").resolve()
+_VENV_PY = _VENV / "bin" / "python"
+_REEXEC_FLAG = "_GTL_VENV_REEXEC"
+
+
+def _in_venv() -> bool:
+    try:
+        return Path(sys.executable).resolve().is_relative_to(_VENV)
+    except (OSError, ValueError):
+        return False
+
+
+if (_VENV_PY.is_file() and os.access(_VENV_PY, os.X_OK) and not _in_venv()
+        and os.environ.get(_REEXEC_FLAG) != str(_VENV_PY)):
+    os.environ[_REEXEC_FLAG] = str(_VENV_PY)
+    try:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), str(Path(__file__).resolve())] + sys.argv[1:])
+    except OSError as _e:
+        # venv 解释器坏了：能跑 detect 就跑，跑不了让下面的 import 报清楚的错
+        print(f"[gtl] 切换到 venv 解释器失败（{_e}），用当前解释器继续", file=sys.stderr)
+        os.environ.pop(_REEXEC_FLAG, None)
 
 from core.detect import detect, normalize_input
 from core.engines import get_adapter
@@ -82,12 +107,26 @@ def cmd_extract(a):
     ad = get_adapter(d.engine, d.variant)
     ad.prepare(d.root, print)          # VX Ace 在这里解 rgss3a
     items = ad.extract(d.root, print)
-    out = Path(a.out or f"{d.root.name}.text.json")
-    out.write_text(json.dumps({"meta": {"root": str(d.root), "engine": d.engine,
-                                        "count": len(items),
-                                        "unique": len({i["src"] for i in items})},
-                               "items": items}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
+    # P2-10：以前默认写 `f"{d.root.name}.text.json"` —— 相对 cwd 的相对路径，
+    # 从 cron / systemd（cwd 常为 /）或只读目录启动会直接崩在 write_text，
+    # 而且不建父目录、不检查可写。改成默认落在游戏根目录的 _galgame_tl 里，
+    # 显式 --out 时同样转绝对路径 + mkdir + 明确的错误信息。
+    if a.out:
+        out = Path(a.out).expanduser().resolve()
+    else:
+        out = (Path(d.root).resolve() / "_galgame_tl"
+               / f"{Path(d.root).name}.text.json")
+    payload = json.dumps({"meta": {"root": str(d.root), "engine": d.engine,
+                                   "count": len(items),
+                                   "unique": len({i["src"] for i in items})},
+                          "items": items}, ensure_ascii=False, indent=1)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload, encoding="utf-8")
+    except OSError as e:
+        print(f"写不出提取结果：{out}\n  {e}\n"
+              f"（换个可写位置：--out /path/to/xxx.text.json）", file=sys.stderr)
+        return 3
     print(f"\n{len(items)} 条（唯一 {len({i['src'] for i in items})}）-> {out}")
     return 0
 

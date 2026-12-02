@@ -15,6 +15,7 @@ from __future__ import annotations
 import glob
 import os
 import platform
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,11 +141,50 @@ def ensure_libglu(root: Path, copy: bool = True) -> tuple[bool, str]:
     return False, "系统缺 libGLU.so.1，且没找到可借用的副本（装 libglu1-mesa）"
 
 
+def _xauth_usable(path: str) -> bool:
+    """文件存在、可读，而且**看起来真是一份 Xauthority**。
+
+    审计 P2-8：只校验 is_file() + R_OK 会选中一个空文件/别的东西；
+    `env.xauthority` 指向它之后，`Authorization required` 照样出现，
+    而「找不到 cookie」的提示也不会触发。Xauthority 的格式是若干个
+    big-endian uint16 长度前缀的字段，首个字段是 family（正常很小），
+    所以「非空 + 首两字节解出来是合理 family」就足够区分空文件。
+    """
+    try:
+        p = Path(path)
+        if not (p.is_file() and os.access(path, os.R_OK)):
+            return False
+        data = p.read_bytes()
+    except OSError:
+        # 审计 P2-7：读不到就当「这个候选不可用」，跳过继续试下一个 ——
+        # 这里吞是安全的，因为候选列表里还有别的来源，且返回空串时调用方
+        # 会记一条「找不到 X11 cookie」的 note（见 prepare()）。
+        return False
+    if len(data) < 4:
+        return False
+    family = int.from_bytes(data[0:2], "big")
+    # 已知 family：0(Internet) 1(DECnet) 2(Chaos) 5(Local) 6(Krb5) 256+ 为厂商
+    return family < 0x4000
+
+
 def _xauthority() -> str:
-    for c in (os.environ.get("XAUTHORITY"),
-              *sorted(glob.glob(f"/run/user/{os.getuid()}/.mutter-Xwaylandauth.*")),
-              str(Path.home() / ".Xauthority")):
-        if c and Path(c).is_file() and os.access(c, os.R_OK):
+    """挑一个可用的 Xauthority。
+
+    审计 P2-8：旧的候选顺序把 `$XAUTHORITY` 放第一，只校验存在/可读，
+    于是 Wayland 会话里那个「存在但没 cookie」的文件会盖掉 mutter 的
+    正确 cookie。新顺序：
+      1) mutter Xwayland 生成的（Wayland 会话里唯一可靠的来源）
+      2) `$XAUTHORITY`（用户显式指定，但仍要能解析出内容）
+      3) `~/.Xauthority`
+    并且每个候选都过 `_xauth_usable`，失效的直接跳过。
+    """
+    cands = sorted(glob.glob(f"/run/user/{os.getuid()}/.mutter-Xwaylandauth.*"))
+    env_xa = os.environ.get("XAUTHORITY")
+    if env_xa:
+        cands.append(env_xa)
+    cands.append(str(Path.home() / ".Xauthority"))
+    for c in cands:
+        if c and _xauth_usable(c):
             return c
     return ""
 
@@ -176,26 +216,58 @@ def prepare(root: Path, fix_libglu: bool = True, want_run: bool = True) -> Rende
 
 
 def read_log(root: Path) -> str:
+    return _read_log_ex(root)[0]
+
+
+def _read_log_ex(root: Path) -> tuple[str, str]:
+    """读 log.txt，返回 (内容, 错误说明)。
+
+    审计 P2-7 / P2-9：旧实现 `except Exception: return ""` 把「文件不存在」
+    「权限不足」「编码炸了」全压成空串，`diagnose()` 于是静默返回空列表，
+    用户以为「上次没问题」。这里保留原因，交由 `diagnose()` 决定怎么报。
+    编码用 `utf-8-sig`：Ren'Py 的 log.txt 常带 BOM，`utf-8 + errors="replace"`
+    会把 BOM 变成替换字符，进而让后面的匹配串整体错位。
+    """
     p = root / "log.txt"
     try:
-        return p.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return ""
+        return p.read_text(encoding="utf-8-sig", errors="replace"), ""
+    except FileNotFoundError:
+        # 没启动过 = 正常状态，不是异常，不报（否则每个新游戏都多一行噪音）。
+        return "", ""
+    except OSError as e:
+        return "", f"读 log.txt 失败: {e}"
+
+
+def _norm_log_line(line: str) -> str:
+    return line.replace("\ufeff", "").strip().lower()
 
 
 def diagnose(root: Path) -> list[str]:
-    """跑之前先读上次的 log.txt，把已知症状翻成人话。"""
-    log = read_log(root)
+    """跑之前先读上次的 log.txt，把已知症状翻成人话。
+
+    审计 P2-9：旧实现用精确子串 `in log` —— 日志带路径前缀、折行、
+    大小写变化（`libGLU.so.1` / `libGLU.so`）、或多语言文案时全部落空。
+    现在按行归一化（去 BOM / strip / lower）后用正则匹配变体。
+    """
+    log, err = _read_log_ex(root)
+    if not log:
+        return [err] if err else []
+    lines = [_norm_log_line(l) for l in log.splitlines()]
+    flat = " ".join(lines)          # 折行被拆开的情况用空格拼接再匹配
     out = []
-    if "libGLU.so.1: cannot open shared object file" in log:
+    if re.search(r"libglu\.so(\.1)?\s*:\s*cannot open shared object", flat) \
+            or re.search(r"libglu\.so(\.1)?.*(?:no such file|cannot open)", flat):
         out.append("上次启动缺 libGLU.so.1 → 退回软件渲染，会极卡")
-    if "Unknown renderer: gl" in log:
+    if re.search(r"unknown renderer\s*:\s*gl", flat):
         out.append("上次没能用上 OpenGL 渲染")
-    if "wayland not available" in log:
+    if re.search(r"wayland.*(?:not available|unavailable|not supported)", flat):
         out.append("上次走 Wayland 失败（Ren'Py 7.x 只支持 X11）")
-    if "Authorization required, but no authorization protocol specified" in log:
+    if re.search(r"authorization required.*no authorization protocol", flat) \
+            or re.search(r"x11.*authori[sz]ation.*(?:denied|failed)", flat):
         out.append("上次 X11 授权被拒（缺 XAUTHORITY）")
-    m = [l for l in log.splitlines() if l.startswith("Renderer:")]
+    if re.search(r"different serialization layout", flat):
+        out.append("上次 Unity 报 serialization layout 不一致（译文变长，需运行时方案）")
+    m = [l for l in lines if l.startswith("renderer:")]
     if m:
         out.append("上次渲染器: " + m[0].split(":", 1)[1].strip())
     return out

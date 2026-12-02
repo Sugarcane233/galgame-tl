@@ -199,15 +199,25 @@ def _key(path: Path) -> str:
 
 
 def _related(a: Path, b: Path) -> bool:
-    """两个路径是不是指向同一个游戏（互相包含，或识别出的 root 相同）。
+    """两个路径是不是指向**同一个游戏**。
 
     为什么需要：一个游戏常有两层目录 —— 外层是发行包
     （`Star_Knightess_Aura/`），里层才是引擎根（`star-knightess-aura-linux/`）。
-    用户可能先拖外层、后来又拖里层，库里就出现两行同一个游戏；更麻烦的是
-    删掉其中一个后，另一个还留着但游戏已经不在了。
+    用户可能先拖外层、后来又拖里层，库里就出现两行同一个游戏。
 
-    判据用「一个是另一个的祖先」，比路径字符串前缀更准（不会把
-    `Game` 和 `Game2` 判成相关）。
+    **判据必须收紧**（审计 A4 P2-8）。旧实现只判「一个是另一个的祖先」
+    就返回 True，于是：
+      - 用户先拖了 `~/下载/合集`（一个装了 10 个游戏的父目录），
+      - 再拖 `~/下载/合集/游戏A`，
+    两者被判成同一个游戏 → `add()` 复用父目录那条 → **游戏A 的记录根本
+    没进库**；更糟的是 `remove()` 用列表推导把所有 `_related` 的条目一起
+    过滤，删「游戏A」会把「合集」那条也一起摘掉，而且立刻 `save()` 落盘，
+    撤销不了。
+
+    正确判据（三条按可靠性降序）：
+      1. resolve 后完全相同；
+      2. detect 出来的引擎根相同（最准 —— 两个不同拖入层级最终落到同一层）；
+      3. 互为祖先，**且深度差 ≤ 2**（发行包最多套两层：`包/游戏/引擎根`）。
     """
     try:
         ra, rb = a.resolve(), b.resolve()
@@ -215,17 +225,29 @@ def _related(a: Path, b: Path) -> bool:
         ra, rb = a, b
     if ra == rb:
         return True
+
+    # 2) 引擎根相同 —— 这是「同一个游戏」最强的证据
+    try:
+        ka = detect(ra).root.resolve()
+        kb = detect(rb).root.resolve()
+        if ka == kb:
+            return True
+        # 引擎根不同就是不同游戏，不管外层目录怎么嵌套
+        return False
+    except Exception:
+        pass
+
+    # 3) 退回祖先判据，但限制层数差（避免把「合集目录」和里面的游戏判同）
     for x, y in ((ra, rb), (rb, ra)):
         try:
-            x.relative_to(y)
-            return True
+            rel = x.relative_to(y)
         except ValueError:
             continue
-    # 路径不同但识别到同一个引擎根，也是同一个游戏
-    try:
-        return detect(ra).root.resolve() == detect(rb).root.resolve()
-    except Exception:
+        # rel.parts 为空是同路径（上面已排除）；1~2 层才算发行包套嵌
+        if 1 <= len(rel.parts) <= 2:
+            return True
         return False
+    return False
 
 
 def add(entries: list[GameEntry], path: str | os.PathLike,
@@ -595,12 +617,27 @@ def scan(roots: Optional[Iterable[Path]] = None,
     found: list[tuple[Path, Detection]] = []
     seen: set[str] = set()
 
-    # 广度优先，逐层加目录，这样浅层的游戏先被找到
-    queue: list[tuple[Path, int]] = [(r, 0) for r in roots]
+    # 广度优先，逐层加目录，这样浅层的游戏先被找到。
+    #
+    # `deque` 而不是 `list.pop(0)`（审计 A4 P2-13）：list 的 pop(0) 是
+    # O(n)，队列上万时每一次弹出都要搬整个列表，扫描明显变慢。
+    from collections import deque
+    queue: deque[tuple[Path, int]] = deque((r, 0) for r in roots)
+    # 遍历量上限（审计 A4 P2-13）：旧实现只按「找到几个游戏」收手，
+    # `found` 一直很少时队列无限增长 —— 注释里说「防误扫 500G 素材目录
+    # 卡死」，实际没做。现在同时限制「检查过多少个目录」。
+    max_dirs = max(2000, limit * 60)
+    visited = 0
+
     while queue and len(found) < limit:
         if stop and stop():
             break
-        d, lvl = queue.pop(0)
+        if visited >= max_dirs:
+            log(f"  扫描目录数到上限（{max_dirs}），先停在这里；"
+                f"可以用「添加目录」手动指定游戏文件夹")
+            break
+        visited += 1
+        d, lvl = queue.popleft()
         try:
             if lvl > 0:
                 det = detect(d)
@@ -620,6 +657,10 @@ def scan(roots: Optional[Iterable[Path]] = None,
         except (PermissionError, OSError):
             continue
         for p in subdirs:
+            # stop() 下放到入队循环（审计 A4 P2-13）：一个目录下几千个子目录
+            # 时，只在每轮开头查一次会迟几百毫秒才响应取消。
+            if stop and stop():
+                return found
             if p.name.startswith(".") or p.name.startswith("_"):
                 continue
             queue.append((p, lvl + 1))
@@ -803,13 +844,26 @@ def apply_delete(plan: DeletePlan, *, game: bool = True, cache: bool = True,
             errs.append(f"{p}: {err}")
             log(f"[删除] ✗ {p} —— {err}")
     if shortcut:
-        # 图标父目录空了就顺手收掉，免得 applications 里堆一串空壳
-        icons = None
+        # 图标目录空了就顺手收掉，免得 applications 里堆一串空壳。
+        #
+        # 逐层判空（审计 A4 P2-5）：旧实现只在**整个** `galgame-tl-icons/`
+        # 为空时 rmdir。而每个游戏有自己的 `<slug>/` 子目录，删掉 `.desktop`
+        # 之后 `<slug>/icon.png` 还在 —— 那个子目录永远非空，整个父目录
+        # 就永远收不掉，越积越多。
         from . import shortcut as sc
         icons = sc._applications_dir() / "galgame-tl-icons"
         try:
-            if icons.is_dir() and not any(icons.iterdir()):
-                icons.rmdir()
+            if icons.is_dir():
+                # 先逐个清空并删除子目录
+                for sub in list(icons.iterdir()):
+                    if sub.is_dir():
+                        try:
+                            if not any(sub.iterdir()):
+                                sub.rmdir()
+                        except OSError:
+                            pass
+                if not any(icons.iterdir()):
+                    icons.rmdir()
         except Exception:
             pass
     return done, errs

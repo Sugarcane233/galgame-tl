@@ -225,23 +225,47 @@ def _game_dir(root: Path) -> Path:
     return root
 
 
-def _uses_tmp(root: Path) -> bool:
+def _note(notes: Optional[list[str]], msg: str) -> None:
+    """往 notes 里加一条，重复的不重复加（install 与 configure 都会探测 TMP）。"""
+    if notes is not None and msg not in notes:
+        notes.append(msg)
+
+
+def _uses_tmp(root: Path,
+              notes: Optional[list[str]] = None,
+              log: Callable[[str], None] = lambda s: None) -> bool:
     """游戏是否用了 TextMeshPro（决定要不要塞 29MB 的 TMP 中文字体包）。
 
     判据看 Assembly-CSharp.dll 里有没有引用 `TMPro` 命名空间。比扫场景可靠：
     场景里 TextMeshProUGUI 是 MonoBehaviour，没有 TypeTree 根本读不出类名。
+
+    审计 A7 C4：这里原来「读不到 DLL」直接 `return False`，等于把「探测失败」
+    静默说成「游戏没用 TMP」—— 调用方据此跳过字体包，中文满屏方框，而
+    note 还会写「游戏没用 TextMeshPro」，把排查方向带偏。现在失败要留痕。
     """
-    for sub in root.glob("*_Data"):
+    seen_dll = False
+    for sub in sorted(root.glob("*_Data")):
         dll = sub / "Managed" / "Assembly-CSharp.dll"
         if not dll.is_file():
             continue
+        seen_dll = True
         try:
-            # 只查前 8MB：字符串表在 PE 里靠前，读完整个 dll 没必要
+            # 先读前 8MB（字符串表在 PE 里靠前，绝大多数命中）；没命中再读全文，
+            # 避免 TMPro 引用落在 8MB 之后时被误判成「没用 TMP」。
             with open(dll, "rb") as f:
                 blob = f.read(8 << 20)
-        except OSError:
+                if b"TMPro" not in blob and b"TextMeshPro" not in blob:
+                    blob = f.read()
+        except OSError as e:
+            msg = f"读不了 {dll.name}（{e}）→ 无法判断是否用 TextMeshPro，字体未替换"
+            _note(notes, msg)
+            log(f"  ⚠ {msg}")
             return False
         return b"TMPro" in blob or b"TextMeshPro" in blob
+    if not seen_dll:
+        msg = "没找到 Assembly-CSharp.dll → 无法判断是否用 TextMeshPro"
+        _note(notes, msg)
+        log(f"  ⚠ {msg}")
     return False
 
 
@@ -386,7 +410,8 @@ def install(root: Path, log: Callable[[str], None] = lambda s: None,
     #
     # 只对声明用了 TMP 的游戏装：纯 UGUI Text 的游戏用 OverrideFont
     # （系统字体名）就够了，塞 29MB 的 bundle 是浪费。
-    if _uses_tmp(root):
+    uses_tmp = _uses_tmp(root, res.notes, log)
+    if uses_tmp:
         if (root / FONT_ASSET).is_file():
             log("TMP 中文字体已存在，跳过")
             res.installed.append("font(cached)")
@@ -400,7 +425,10 @@ def install(root: Path, log: Callable[[str], None] = lambda s: None,
                 _unzip(z, root)
                 res.installed.append("font")
     else:
-        res.notes.append("游戏没用 TextMeshPro，跳过中文字体包")
+        # 探测失败时 _uses_tmp 已经写了真实原因，别再补一句
+        # 「游戏没用 TextMeshPro」把它盖成结论（审计 A7 C4）。
+        if not any("TextMeshPro" in n and "无法判断" in n for n in res.notes):
+            res.notes.append("游戏没用 TextMeshPro，跳过中文字体包")
 
     # --- 启动脚本 ---
     runner = root / "run_bepinex.sh"
@@ -433,34 +461,180 @@ _CJK_FONTS = (
 )
 
 
-def _pick_system_cjk_font() -> str:
-    """挑一个系统上真装了的 CJK 字体族名；没有就返回空串。"""
+def _pick_system_cjk_font(notes: Optional[list[str]] = None,
+                          log: Callable[[str], None] = lambda s: None) -> str:
+    """挑一个系统上真装了的 CJK 字体族名；没有就返回空串。
+
+    审计 A7 C4：探测失败（没 fc-list / 超时 / 没装中文字体）原来一律静默
+    返回 ""，调用方就当「字体没问题」继续走，中文最后显示成方框也没人知道
+    为什么。这里把原因记进 notes。
+    """
     try:
         import subprocess as sp
         out = sp.run(["fc-list", ":lang=zh", "family"], capture_output=True,
                      text=True, timeout=8).stdout
-    except Exception:
+    except FileNotFoundError:
+        msg = "本机没有 fc-list（未装 fontconfig）→ 无法探测系统中文字体"
+        _note(notes, msg)
+        log(f"  ⚠ {msg}")
+        return ""
+    except Exception as e:
+        msg = f"探测系统中文字体失败（{e}）→ OverrideFont 未填"
+        _note(notes, msg)
+        log(f"  ⚠ {msg}")
         return ""
     have = {line.split(",")[0].strip() for line in out.splitlines() if line.strip()}
     for name in _CJK_FONTS:
         if name in have:
             return name
+    msg = ("系统里没找到候选中文字体（Noto Sans CJK SC 等）→ "
+           "OverrideFont 为空，非 TMP 文本的中文会显示成方块")
+    _note(notes, msg)
+    log(f"  ⚠ {msg}")
     return ""
 
 
-def _font_values(root: Path) -> tuple[str, str]:
+def _font_values(root: Path, notes: Optional[list[str]] = None,
+                 log: Callable[[str], None] = lambda s: None) -> tuple[str, str]:
     """生成 ini 模板时该填的两个字体值：(OverrideFont, OverrideFontTextMeshPro)。
 
     TMP 游戏挂 asset bundle 名（`arialuni_sdf_u2018`）；纯 UGUI 游戏挂系统
     字体族名。两者互斥：给 UGUI 游戏填 TMP 的包名没用，反之亦然。
     """
-    if _uses_tmp(root) and (root / FONT_ASSET).is_file():
-        return "", FONT_ASSET
-    return _pick_system_cjk_font(), ""
+    if _uses_tmp(root, notes, log):
+        if (root / FONT_ASSET).is_file():
+            return "", FONT_ASSET
+        msg = (f"用了 TextMeshPro 但游戏目录里没有 {FONT_ASSET} → "
+               "TMP 字体未替换，中文会显示方块")
+        _note(notes, msg)
+        log(f"  ⚠ {msg}")
+        return "", ""
+    return _pick_system_cjk_font(notes, log), ""
+
+
+def _ini_key_sections() -> dict[str, str]:
+    """从 INI_TEMPLATE 里抽出 `键 → [段]`。
+
+    审计 A7 C1：旧实现把「模板里缺的键」一律塞进 `[Service]`。而
+    `MaxCharactersPerTranslation` / `GeneratePartialTranslations` /
+    `OverrideFont*` 都属于 `[Behaviour]` —— 塞错段 XUnity 按段解析读不到，
+    超长台词照样不翻（还是默认 200），字体开关也不生效，但函数仍然打印
+    「配置已改」并返回 True。这里以模板本身为准生成映射，模板永远是真相。
+    """
+    out: dict[str, str] = {}
+    cur = ""
+    for line in INI_TEMPLATE.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur = s
+        elif cur and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k:
+                out[k] = cur
+    return out
+
+
+KEY_TO_SECTION = _ini_key_sections()
+
+# 模板里没有、但 XUnity 会读的键，按前缀兜底（防止将来模板瘦身）
+_SECTION_BY_PREFIX = (
+    ("Endpoint", "[Service]"),
+    ("FallbackEndpoint", "[Service]"),
+    ("KeepEndpoint", "[Service]"),
+    ("Language", "[General]"),
+    ("FromLanguage", "[General]"),
+    ("Directory", "[Files]"),
+    ("OutputFile", "[Files]"),
+    ("CacheDirectory", "[Files]"),
+    ("Substitution", "[Files]"),
+    ("Preprocessors", "[Files]"),
+    ("Postprocessors", "[Files]"),
+    ("IgnoreWhitespace", "[Behaviour]"),
+    ("MaxCharacters", "[Behaviour]"),
+    ("GeneratePartial", "[Behaviour]"),
+    ("GenerateStatic", "[Behaviour]"),
+    ("OverrideFont", "[Behaviour]"),
+    ("OverrideFontSize", "[Behaviour]"),
+    ("FallbackFont", "[Behaviour]"),
+    ("ResizeUI", "[Behaviour]"),
+    ("ForceUI", "[Behaviour]"),
+    ("EnableTranslation", "[Behaviour]"),
+    ("IgnoreText", "[Behaviour]"),
+    ("EnableSilentMode", "[Behaviour]"),
+    ("Texture", "[Texture]"),
+    ("EnableTexture", "[Texture]"),
+    ("PreferredStorage", "[ResourceRedirector]"),
+    ("EnableTextAsset", "[ResourceRedirector]"),
+    ("UserAgent", "[Http]"),
+    ("DisableCertificate", "[Http]"),
+    ("EnableConsole", "[Debug]"),
+    ("EnableIMGUI", "[TextFrameworks]"),
+    ("EnableUGUI", "[TextFrameworks]"),
+    ("EnableTextMesh", "[TextFrameworks]"),
+    ("EnableNGUI", "[TextFrameworks]"),
+    ("EnableFairyGUI", "[TextFrameworks]"),
+    ("EnableUIElements", "[TextFrameworks]"),
+)
+
+
+def _section_of(key: str) -> Optional[str]:
+    """这个键该在哪个段；认不出返回 None。"""
+    if key in KEY_TO_SECTION:
+        return KEY_TO_SECTION[key]
+    for prefix, sec in _SECTION_BY_PREFIX:
+        if key.lower().startswith(prefix.lower()):
+            return sec
+    return None
+
+
+_INI_HEAD_RX = re.compile(r"^\[[^\]]+\]\s*$")
+
+
+def _ini_put(txt: str, key: str, val: str) -> tuple[str, bool]:
+    """把 `key=val` 写进它所属的段，返回 (新文本, 是否找到了所属段)。
+
+    只在目标段范围内做替换 —— 不同段可能有同名键（`Directory` 在
+    `[Files]` 和 `[Texture]` 是两个意思），全文 `count=1` 会改错。
+    """
+    sec = _section_of(key)
+    lines = txt.splitlines()
+    if sec is not None:
+        start = None
+        for i, line in enumerate(lines):
+            if line.strip().lower() == sec.lower():
+                start = i
+                break
+        if start is not None:
+            end = len(lines)
+            for j in range(start + 1, len(lines)):
+                if _INI_HEAD_RX.match(lines[j].strip()):
+                    end = j
+                    break
+            rx = re.compile(rf"^\s*{re.escape(key)}\s*=")
+            for j in range(start + 1, end):
+                if rx.match(lines[j]):
+                    lines[j] = f"{key}={val}"
+                    return "\n".join(lines) + "\n", True
+            # 段在、键不在 → 插到段头第一行
+            lines.insert(start + 1, f"{key}={val}")
+            return "\n".join(lines) + "\n", True
+        # 段整个缺失（ini 被裁过）→ 补一个段
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(sec)
+        lines.append(f"{key}={val}")
+        return "\n".join(lines) + "\n", True
+
+    # 认不出段：先看全文有没有这个键（唯一时改掉即可）
+    rx = re.compile(rf"^\s*{re.escape(key)}\s*=", re.M)
+    if rx.search(txt):
+        return rx.sub(lambda m: f"{key}={val}", txt, count=1), True
+    return txt, False
 
 
 def configure(root: Path, lang: str = "zh-CN", from_lang: str = "en",
-              log: Callable[[str], None] = lambda s: None) -> bool:
+              log: Callable[[str], None] = lambda s: None,
+              notes: Optional[list[str]] = None) -> bool:
     """写 AutoTranslatorConfig.ini，配成「只用离线词表」。
 
     `Endpoint=` 留空 = 不配在线翻译器，XUnity 只查词典；查不到就保持原文
@@ -471,7 +645,10 @@ def configure(root: Path, lang: str = "zh-CN", from_lang: str = "en",
     """
     root = _game_dir(root)
     ini = root / "BepInEx" / "config" / "AutoTranslatorConfig.ini"
-    fv = _font_values(root)
+    probe_notes: list[str] = []
+    fv = _font_values(root, probe_notes, log)
+    if notes is not None:
+        notes.extend(probe_notes)
     if not ini.is_file():
         ini.parent.mkdir(parents=True, exist_ok=True)
         ini.write_text(
@@ -504,12 +681,24 @@ def configure(root: Path, lang: str = "zh-CN", from_lang: str = "en",
     elif fv[0]:
         subs["OverrideFont"] = fv[0]
         log(f"中文字体已挂（系统字体）：{fv[0]}")
+
+    unknown: list[str] = []
     for k, v in subs.items():
-        pat = re.compile(rf"^{k}=.*$", re.M)
-        if pat.search(txt):
-            txt = pat.sub(lambda m, v=v: f"{k}={v}", txt, count=1)
-        elif "[Service]" in txt:
-            txt = txt.replace("[Service]", f"[Service]\n{k}={v}", 1)
+        txt, ok = _ini_put(txt, k, v)
+        if not ok:
+            unknown.append(k)
+    if unknown:
+        # 认不出段的键才退到 [Service]，并且要说清楚塞了几个
+        for k in unknown:
+            if "[Service]" in txt:
+                txt = txt.replace("[Service]", f"[Service]\n{k}={subs[k]}", 1)
+            else:
+                txt = "[Service]\n" + "\n".join(f"{k}={subs[k]}" for k in unknown) + "\n\n" + txt
+                break
+        log(f"  ⚠ {len(unknown)} 个未知键塞进 [Service]：{', '.join(unknown)}")
+        if notes is not None:
+            notes.append(f"{len(unknown)} 个未知 ini 键塞进 [Service]（{', '.join(unknown)}），"
+                         "XUnity 可能读不到")
     ini.write_text(txt, encoding="utf-8")
     log(f"配置已改：Language={lang} FromLanguage={from_lang} Endpoint=(空，纯离线)")
     return True
@@ -710,7 +899,7 @@ def apply_runtime(root: Path, cache: dict[str, str], lang: str = "zh-CN",
     if not res.ok:
         return res
     root = _game_dir(root)
-    if not configure(root, lang, from_lang, log):
+    if not configure(root, lang, from_lang, log, res.notes):
         res.notes.append("配置失败：先手动跑一次游戏生成 ini")
         res.ok = False
         return res
@@ -721,6 +910,36 @@ def apply_runtime(root: Path, cache: dict[str, str], lang: str = "zh-CN",
 
 
 # ---------------------------------------------------------------- 校验
+def _log_candidates(root: Path, logf: Path) -> list[Path]:
+    """这次运行可能把 Unity 日志写到哪里。
+
+    审计 A7 C3：`-logFile` 是交给 `run_bepinex.sh` 的参数，模板不保证把
+    `"$@"` 透传给 Unity。参数没透传时 Unity 照默认规则写到
+    `~/.config/unity3d/<公司>/<产品>/Player.log`，我们传的 logf 永不生成，
+    于是 `text=""` → 三个计数全 0 → 报 ok=True，校验完全空转。
+    所以按「我们指定的 → BepInEx → Unity 默认」依次找，谁有内容用谁。
+    """
+    out = [logf, root / "BepInEx" / "LogOutput.log", root / "Player.log"]
+    cfg = Path.home() / ".config" / "unity3d"
+    if cfg.is_dir():
+        try:
+            out.extend(sorted(cfg.glob("*/*/Player.log"), key=lambda p: p.stat().st_mtime,
+                              reverse=True)[:3])
+            out.extend(sorted(cfg.glob("*/Player.log"), key=lambda p: p.stat().st_mtime,
+                              reverse=True)[:3])
+        except OSError:
+            pass
+    # 去重保序
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for p in out:
+        k = str(p)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
+
+
 def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
     """启动游戏一次并检查日志：不该有 serialization 警告或 corrupted。"""
     root = _game_dir(root)
@@ -734,11 +953,28 @@ def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
     except OSError:
         pass
     try:
-        cp = subprocess.run(["timeout", "45", "./run_bepinex.sh", "-logFile", str(logf)],
+        # 审计 A7 C3：`subprocess.run(list, ...)` **不经 shell**，参数里的引号
+        # 会变成路径的字面字符（Unity 就会写一个叫 `"xxx.log"` 的文件）。
+        # 所以这里传裸路径，由 shell 脚本自己在 `"$@"` 处负责带引号透传；
+        # 拿到路径后 `-logFile` 的值本身含空格也能正常落地。
+        cp = subprocess.run(["timeout", "45", "./run_bepinex.sh",
+                             "-logFile", str(logf)],
                             cwd=root, capture_output=True, timeout=60)
     except Exception as e:
         return {"ok": False, "error": str(e)}
-    text = logf.read_text(encoding="utf-8", errors="replace") if logf.exists() else ""
+    text = ""
+    used_log = logf
+    for cand in _log_candidates(root, logf):
+        try:
+            if cand.is_file():
+                t = cand.read_text(encoding="utf-8", errors="replace")
+            else:
+                continue
+        except OSError:
+            continue
+        if t.strip():
+            text, used_log = t, cand
+            break
     out = {
         "ok": True,
         "layout_warnings": text.count("serialization layout"),
@@ -746,7 +982,7 @@ def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
         "translated": text.count("Setting text on"),
         "xunity_loaded": "Loaded XUnity.AutoTranslator into Unity" in text,
         "rc": cp.returncode,
-        "log": str(logf),
+        "log": str(used_log),
     }
     if out["layout_warnings"] or out["corrupted"]:
         out["ok"] = False
@@ -770,6 +1006,12 @@ def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
         out["ok"] = False
         out["error"] = (f"游戏自行退出（exit={rc}），不是被 timeout 杀掉；"
                         f"{'日志末尾：' + tail if tail else '日志为空，可能根本没启动'}")
+    elif not text.strip():
+        # 跑到超时但一份日志都没有 = 参数没透传且默认日志也没落盘，
+        # 这时上面三个计数必然全 0，不能当成「零警告零错误」通过（审计 C3）。
+        out["ok"] = False
+        out["error"] = ("日志为空（找过 -logFile / BepInEx/LogOutput.log / "
+                        "~/.config/unity3d），游戏可能压根没启动")
     elif not out["xunity_loaded"]:
         # 跑了 45 秒但 XUnity 没加载 = BepInEx 起来了、插件没加载，
         # 词表自然也没生效。这种「看起来成功其实什么都没换」最坑。

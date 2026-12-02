@@ -40,6 +40,7 @@ Wine 就是普通的 `wine <game.exe>`，工作目录设成游戏根目录（很
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,7 +54,7 @@ COMPAT_KINDS = ("proton", "wine")
 class Compat:
     """一个可用的兼容层。"""
 
-    kind: str                 # "proton" | "wine"
+    kind: str                 # "proton" | "wine" | "flatpak"
     path: str                 # 可执行文件（proton 是 <dir>/proton，wine 是 wine）
     label: str = ""           # 给人看的名字
     version: str = ""
@@ -146,25 +147,61 @@ def _proton_version(d: Path) -> str:
     return ""
 
 
-def find_compat(prefer: str = "") -> Optional[Compat]:
-    """按优先级找一个能用的兼容层。prefer 可指定 "proton" / "wine"。"""
+def _flatpak_compat(log=None) -> Optional[Compat]:
+    """flatpak 版 Steam 里的 Proton（优先级 4）。
+
+    审计 A7 C5：文档承诺的第 4 级原来压根没实现，只写了个 flatpak 的
+    数据目录去 glob。用户只有 flatpak Steam 时一律 `return None`。
+    """
+    fp = shutil.which("flatpak")
+    if not fp:
+        return None
+    # 只有装了 Steam 这个 app 才谈得上用它跑 proton
+    try:
+        import subprocess
+        cp = subprocess.run([fp, "list", "--app", "--columns=application"],
+                            capture_output=True, text=True, timeout=10)
+        if "com.valvesoftware.Steam" not in (cp.stdout or ""):
+            return None
+    except Exception:
+        return None
+    sroot = Path(os.path.expanduser(
+        "~/.var/app/com.valvesoftware.Steam/data/Steam"))
+    return Compat("flatpak", fp, "Flatpak Steam（Proton）", "",
+                  steam_root=str(sroot) if sroot.is_dir() else "")
+
+
+def find_compat(prefer: str = "", log=None) -> Optional[Compat]:
+    """按优先级找一个能用的兼容层。prefer 可指定 "proton" / "wine"。
+
+    审计 A7 C5：显式指定（`prefer` / `GALGAME_TL_COMPAT`）失败后不能直接
+    放弃 —— 那会让「明明有 wine 却报找不到兼容层」的用户无从下手。现在显式
+    项只是**首选**，失败留一句日志后继续按自动顺序挑。
+    """
+    log = log or (lambda *a: None)
     explicit = (prefer or os.environ.get("GALGAME_TL_COMPAT", "")).strip()
-    order = [explicit] if explicit else list(COMPAT_KINDS)
-    if explicit and explicit not in COMPAT_KINDS:
-        # 当成一个路径：要么是 proton 目录，要么是可执行文件
-        p = Path(os.path.expanduser(explicit))
+
+    def _try_explicit(spec: str) -> Optional[Compat]:
+        p = Path(os.path.expanduser(spec))
         if (p / "proton").is_file():
-            # 猜 steam 根：<root>/steamapps/common/<proton> → <root>
-            sroot = p
-            for _ in range(3):
-                sroot = sroot.parent
-            return Compat("proton", str(p / "proton"),
-                          f"Proton（{p.name}）", _proton_version(p),
-                          steam_root=str(sroot))
+            return Compat("proton", str(p / "proton"), f"Proton（{p.name}）",
+                          _proton_version(p),
+                          steam_root=_steam_root_of(p / "proton"))
         if p.is_file():
             kind = "proton" if "proton" in p.name.lower() else "wine"
             return Compat(kind, str(p), str(p))
         return None
+
+    if explicit:
+        got = _try_explicit(explicit)
+        if got is not None:
+            return got
+        # 也可能是 "proton" / "wine" 这种名字，交给下面的循环先试它
+        if explicit not in COMPAT_KINDS:
+            log(f"  指定的兼容层 `{explicit}` 不可用，改为自动挑选")
+
+    order = [explicit] if explicit in COMPAT_KINDS else []
+    order += [k for k in COMPAT_KINDS if k not in order]
 
     for kind in order:
         if kind == "proton":
@@ -176,12 +213,20 @@ def find_compat(prefer: str = "") -> Optional[Compat]:
                 return Compat("proton", str(d / "proton"),
                               f"Proton（{d.name}）", _proton_version(d),
                               steam_root=str(sroot))
+            log("  没找到 Steam 里的 Proton，继续找 wine")
             continue
         if kind == "wine":
             for name in ("wine", "wine64"):
                 exe = shutil.which(name)
                 if exe:
                     return Compat("wine", exe, "Wine", _wine_version(exe))
+            continue
+
+    fp = _flatpak_compat(log)
+    if fp is not None:
+        log("  用 flatpak 版 Steam 的 Proton")
+        return fp
+    log("  没有可用的兼容层（Proton / Wine / flatpak 都没有）")
     return None
 
 
@@ -257,6 +302,33 @@ def _exe_of(root: Path) -> Optional[Path]:
     return cands[0][2]
 
 
+def _win_hint(root: Path, hint: str) -> Optional[Path]:
+    """把 detect() 给的 Windows 路径线索变成 POSIX 路径（审计 A7 C6）。
+
+    `det.launch` 可能是 `Game\\nw.exe`、`data\\Game.exe` 或
+    `C:\\Games\\x\\Game.exe`。POSIX 上 `\\` 不是分隔符，`root / p` 拼出的
+    路径永远不存在，于是白跑回退逻辑、启动器生成不出来。
+    """
+    h = str(hint).strip().strip('"')
+    if not h:
+        return None
+    h = h.replace("\\", "/")
+    # 剥盘符：C:/Games/x/Game.exe
+    h = re.sub(r"^[A-Za-z]:", "", h).lstrip("/")
+    if not h:
+        return None
+    cand = root / h
+    if cand.is_file():
+        return cand
+    # 线索可能带发行包里的多余前缀（`GameDir/Game.exe` 而 root 已是 GameDir），
+    # 逐段退：从最右的 .exe 名开始匹配。
+    name = h.rsplit("/", 1)[-1]
+    for p in root.rglob(name):
+        if p.is_file():
+            return p
+    return None
+
+
 def pick_exe(root: Path, det=None) -> Optional[Path]:
     """优先 detect 给的线索（Ren'Py 的 <name>.exe / MZ 的 Game.exe 之类）。
 
@@ -266,36 +338,45 @@ def pick_exe(root: Path, det=None) -> Optional[Path]:
                 Game.exe  data/  js/
     而 detect() 把 root 定在外层（它靠 glob 找到内层的 System.json）。
     直接在外层找 .exe 会一个都找不到 —— 这就是「勾了开关、快捷方式跑不起来」
-    的直接原因之一。所以外层找不到时，往子目录里看一层。
+    的直接原因之一。所以外层找不到时，往子目录里看（两层）。
     """
     root = Path(root)
     hint = getattr(det, "launch", None) if det is not None else None
     if hint:
-        p = Path(hint)
-        if not p.is_absolute():
-            p = root / p
-        if p.is_file() and p.suffix.lower() == ".exe":
+        p = _win_hint(root, hint)
+        if p is not None and p.suffix.lower() == ".exe":
             return p
     got = _exe_of(root)
     if got is not None:
         return got
-    # 外层包目录：只钻一层，且优先挑「像游戏根」的子目录
+    # 外层包目录：钻两层，优先挑「像游戏根」的子目录
     best: Optional[tuple[int, int, Path]] = None
-    for sub in sorted(root.iterdir()):
-        if not sub.is_dir() or sub.name.startswith((".", "_")):
+    subs: list[Path] = []
+    try:
+        subs = [s for s in sorted(root.iterdir())
+                if s.is_dir() and not s.name.startswith((".", "_"))]
+        # 第二层（发行包套两层目录很常见）
+        subs += [s for first in subs
+                 for s in sorted(first.iterdir())
+                 if s.is_dir() and not s.name.startswith((".", "_"))]
+    except OSError:
+        subs = []
+    for sub in subs:
+        try:
+            exe = _exe_of(sub)
+        except OSError:
             continue
-        exe = _exe_of(sub)
         if exe is None:
             continue
         # 有 data/ 或 www/ 或 <name>_Data/ 的更像游戏根
         score = 0
-        if (sub / "data").is_dir() or (sub / "www").is_dir():
-            score += 2
-        if any(x.name.endswith("_Data") for x in sub.iterdir() if x.is_dir()):
-            score += 2
-        if (sub / "renpy").is_dir():
-            score += 2
         try:
+            if (sub / "data").is_dir() or (sub / "www").is_dir():
+                score += 2
+            if any(x.name.endswith("_Data") for x in sub.iterdir() if x.is_dir()):
+                score += 2
+            if (sub / "renpy").is_dir():
+                score += 2
             size = exe.stat().st_size
         except OSError:
             size = 0
@@ -303,6 +384,23 @@ def pick_exe(root: Path, det=None) -> Optional[Path]:
         if best is None or cand[:2] > best[:2]:
             best = cand
     return best[2] if best else None
+
+
+def _safe_label(compat: "Compat") -> str:
+    """脚本注释里能安全放的一行标签（审计 A7 C2）。
+
+    `compat.summary()` 里的版本号来自 Proton 目录下的 `version` / `proton`
+    文件首行，内容不受控：可能含换行、`$()`、反引号。它被直接 format 进
+    `# 兼容层：{label}`，一旦含换行，第二行起就成了可执行的 shell 代码
+    （label 没走 `_sq`，只有 ROOT/EXE/PREFIX 走了）。
+    """
+    raw = compat.summary()
+    line = raw.splitlines()[0] if raw.splitlines() else ""
+    # 控制字符 + shell 元字符一律剔除，注释行只留可读内容
+    line = "".join(ch for ch in line if ch.isprintable())
+    for ch in ("$", "`", "\\", '"', "'", "#", ";", "&", "|", ">", "<", "(", ")"):
+        line = line.replace(ch, "")
+    return line.strip()[:80] or compat.kind
 
 
 def launcher_script(root: Path, exe: Path, compat: Compat,
@@ -321,10 +419,26 @@ set -e
 ROOT={root}
 EXE={exe}
 PREFIX_DIR={prefix}
-""".format(label=compat.summary(), root=q(str(root)),
+""".format(label=_safe_label(compat), root=q(str(root)),
            exe=q(str(exe)), prefix=q(str(prefix)))
 
-    if compat.kind == "proton":
+    if compat.kind == "flatpak":
+        body = """
+FLATPAK={flatpak}
+if ! command -v "$FLATPAK" >/dev/null 2>&1; then
+    echo "找不到 flatpak —— 装 flatpak 或在 Steam 里装 Proton 后重新生成。" >&2
+    exit 1
+fi
+STEAM_ROOT={steam_root}
+mkdir -p "$PREFIX_DIR"
+export STEAM_COMPAT_DATA_PATH="$PREFIX_DIR"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT"
+export STEAM_COMPAT_MOUNTS="$STEAM_ROOT"
+cd "$ROOT"
+exec "$FLATPAK" run --command=proton {appid} run "$EXE" "$@"
+""".format(flatpak=q(compat.path), steam_root=q(compat.steam_root or ""),
+           appid="com.valvesoftware.Steam")
+    elif compat.kind == "proton":
         body = """
 PROTON={proton}
 STEAM_ROOT={steam_root}

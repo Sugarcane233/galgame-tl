@@ -275,7 +275,7 @@ def _quote_open(line: str) -> bool:
 
 def _iter_say_lines(path: Path):
     """只在 label 块内提取 say；menu prompt 与 choice 内的 nointeract 都要正确标记"""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _read_text_multi(path)
     # 行号用逻辑行的**起始物理行号**，和 Ren'Py 报的位置一致。
     numbered = list(_logical_lines(text))
     in_label = False
@@ -446,8 +446,14 @@ def _iter_ui_strings(path: Path):
     strings 表只留一条，菜单永久漏句。
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+        # 多编码真解码（A6 P2-2 / A2 P2-10）：Ren'Py 的 .rpy 理论上是 UTF-8，
+        # 但汉化包/老工程里出现过带 BOM 的 UTF-16 和 cp932。`errors="replace"`
+        # 会把非 UTF-8 字节静静换成 U+FFFD，回填时整行台词变成问号。
+        text = _read_text_multi(path)
+    except Exception as e:
+        # 返回时必须留痕（A6 P2-1）：静默 return 会让这个文件的 UI 文案
+        # 全部漏收，而界面上看不出来。
+        _log_once(f"[提取] 读不了 {path.name}（{type(e).__name__}），该文件 UI 文案跳过")
         return
     # 直接在**整个文件**上匹配，而不是逐行：`__(` 后面换行再写字符串很常见，
     #     return characters_fc3_name + __(
@@ -611,7 +617,7 @@ class RenPyAdapter(EngineAdapter):
             rel = str(p.relative_to(root))
             # label 索引
             marks = []
-            text = p.read_text(encoding="utf-8", errors="replace")
+            text = _read_text_multi(p)
             for ln, line in enumerate(text.split("\n"), 1):
                 m = re.match(r"^\s*label\s+([\w\.]+)", line)
                 if m:
@@ -689,7 +695,19 @@ class RenPyAdapter(EngineAdapter):
         # 整目录重建（幂等）：tl/chinese 是生成物，每次按当前译文重写。
         # 用户在 tl/ 里手改过的内容会丢 —— 这是有意的取舍，手改请改 JSON 再回填。
         if tl_root.exists():
-            shutil.rmtree(tl_root)
+            # 整目录重建前留一份（A6 P2-6）。`tl/chinese` 是生成物，但
+            # 用户可能在里面手改过译文 / 加了自定义 .rpy；直接 rmtree 之后
+            # 一次失败的 apply 就什么都不剩了。改名备份比 rmtree 安全，
+            # 且下次 apply 会覆盖成新的备份（只留一代，不无限堆积）。
+            bak = tl_root.with_name(tl_root.name + ".bak")
+            try:
+                if bak.exists():
+                    shutil.rmtree(bak)
+                tl_root.rename(bak)
+                log(f"  旧译文目录已备份到 {bak.name}/")
+            except OSError as e:
+                log(f"  旧译文目录备份失败（{e}），继续重建")
+                shutil.rmtree(tl_root, ignore_errors=True)
         tl_root.mkdir(parents=True, exist_ok=True)
 
         used, per_file, strings = set(), {}, []
@@ -773,7 +791,7 @@ class RenPyAdapter(EngineAdapter):
             if "tl" in p.relative_to(game).parts:
                 continue
             try:
-                txt = p.read_text(encoding="utf-8", errors="replace")
+                txt = _read_text_multi(p)
             except Exception:
                 continue
             # 字体名可能带空格（"Hillstown Sans.ttf"），字符类比 \w 放宽。
@@ -880,6 +898,62 @@ _UI_JSON = re.compile(r"(?:^|/)(?:Map)?(?:Battle)?HUD\.json$", re.I)
 #   </quest>
 _QUEST_OPEN = re.compile(r"^<quest\s+(\d+):(.+)>\s*$")
 
+# 一次性日志去重（同一条提示不要刷几千行）
+_LOGGED: set[str] = set()
+
+
+def _log_once(msg: str) -> None:
+    if msg in _LOGGED:
+        return
+    _LOGGED.add(msg)
+    import sys
+    print(msg, file=sys.stderr)
+
+
+def _sniff_encoding(p: Path) -> tuple[str, bool]:
+    """返回 (编码, 是否带 UTF-8 BOM)。用于「读进来再原样写回去」的纯文本。"""
+    raw = Path(p).read_bytes()[:4096]
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8", True
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16", False
+    for enc in ("utf-8", "cp932", "shift_jis"):
+        try:
+            raw.decode(enc)
+            return enc, False
+        except UnicodeDecodeError:
+            continue
+    return "utf-8", False
+
+
+def _read_text_multi(p: Path) -> str:
+    """按「UTF-8 → UTF-8-SIG → UTF-16 → cp932 → shift_jis」顺序真解码。
+
+    统一编码口径（A6 P2-2 / A2 P2-10 / A5 P1-12 同族）：旧代码各处
+    `read_text(encoding="utf-8", errors="replace")` 会把非 UTF-8 字节换成
+    U+FFFD，回填时写回去就是一片问号；更糟的是带 BOM 的 UTF-8 会把 BOM
+    当成正文第一个字符，导致首行匹配失败。
+    """
+    raw = Path(p).read_bytes()
+    if not raw:
+        return ""
+    # **UTF-16 只能靠 BOM 判**：它几乎永不解码失败（任意偶数长度字节都能当
+    # 码点），放在无 BOM 的链里会把 cp932 的日文解成一片乱码「한즂」。
+    # 这是实测踩到的（`こんにちは` 的 cp932 字节被 utf-16 抢走）。
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    # 全失败：不丢字节，用 surrogateescape（写回时能原样还原）
+    return raw.decode("utf-8", "surrogateescape")
+
+
 
 def _ui_value_wants_translation(v: str) -> bool:
     """MapHUD 的 Value 里哪些要翻。
@@ -928,10 +1002,22 @@ class RPGMakerAdapter(EngineAdapter):
                 if Path(str(p) + ".bak").exists():
                     continue
                 raw = p.read_bytes()
-                if len(raw) <= 32:
+                # 头是 16 字节（magic 8 + 版本/长度 8），去掉头之后必须有内容。
+                # 旧写 `len(raw) <= 32` 与 `raw[16:]` 两个口径不一致：长度
+                # 17~32 的文件会被当成「非空」解密，产生 1~16 字节的垃圾
+                # 图片，还把原件改名成 .bak（A6 P2-3）。
+                if len(raw) <= 16:
                     continue
+                body = raw[16:]
                 out = p.with_suffix(newext)
-                out.write_bytes(self._xor(raw[16:], key))
+                # 解密结果必须能认出格式，否则 key 错 / 文件本来不是加密资源。
+                # 校验失败就跳过，**绝不 rename 原件**（否则游戏彻底坏掉）。
+                probe = self._xor(body[:16], key)
+                expect = {".png": b"\x89PNG", ".ogg": b"OggS", ".m4a": b"\x00\x00\x00"}[newext]
+                if not probe.startswith(expect):
+                    log(f"  ! {p.name} 解密后不像是 {newext}，跳过（key 可能不对）")
+                    continue
+                out.write_bytes(self._xor(body, key))
                 p.rename(Path(str(p) + ".bak"))
                 cnt += 1
         if cnt:
@@ -1098,7 +1184,11 @@ class RPGMakerAdapter(EngineAdapter):
         `<` 开头的非 quest 行（`// 注释`）和空行跳过。定位用**行号**，
         因为文件结构太松，按偏移改行是最稳的。
         """
-        lines = qf.read_text(encoding="utf-8", errors="replace").split("\n")
+        # 按真实编码读（A6 P2-2）：Quests.txt 是插件写的纯文本，日文环境下
+        # 常是 cp932，`errors="replace"` 会让所有日文变问号，回填时再以 UTF-8
+        # 写回 → 原编码与 BOM 全丢，游戏按 cp932 读就是乱码。
+        q_enc, q_bom = _sniff_encoding(qf)
+        lines = qf.read_bytes().decode(q_enc, "replace").split("\n")
         out: list[dict] = []
         inside = False
         for i, raw in enumerate(lines):
@@ -1174,7 +1264,8 @@ class RPGMakerAdapter(EngineAdapter):
 
         bak = ddir.parent / "_bak_data"
         src = bak / "Quests.txt" if (bak / "Quests.txt").is_file() else ddir / "Quests.txt"
-        lines = src.read_text(encoding="utf-8", errors="replace").split("\n")
+        q_enc, q_bom = _sniff_encoding(src)
+        lines = src.read_bytes().decode(q_enc, "replace").split("\n")
         n = 0
         for ln, kind, dst in pairs:
             if ln >= len(lines):
@@ -1214,7 +1305,9 @@ class RPGMakerAdapter(EngineAdapter):
                 trail = "\r" if lines[ln].endswith("\r") else ""
                 lines[ln] = fixed + trail
             n += 1
-        (ddir / "Quests.txt").write_text("\n".join(lines), encoding="utf-8")
+        # 按原编码 + 原 BOM 写回（A6 P2-2）
+        body = "\n".join(lines).encode(q_enc, "replace")
+        (ddir / "Quests.txt").write_bytes((b"\xef\xbb\xbf" if q_bom else b"") + body)
         log(f"  Quests.txt 回填 {n} 行")
         return n
 
@@ -1296,7 +1389,7 @@ class RPGMakerAdapter(EngineAdapter):
                 break
         name, path = _find_cjk_font()
         if css and path and name:
-            txt = css.read_text(encoding="utf-8", errors="replace")
+            txt = _read_text_multi(css)
             if "galgame-tl-font" not in txt:
                 fonts_dir = css.parent.parent / "fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
@@ -1540,13 +1633,25 @@ class UnityAdapter(EngineAdapter):
         # 脚本类 TextAsset（.lua/.cs/.js）整篇跳过：里面没有要翻的台词，
         # 逐行扫会误抓注释和字符串字面量
         head = text[:400]
-        if re.search(r"^\s*(?:--|//|local\s+\w+\s*=|function\s|def\s|#include)",
-                     head, re.M):
-            return []
+        # 判「整篇是脚本」不能只看开头几行有没有 `--`（A6 P2-4）：
+        # 剧本里 `-- Alice`（破折号 + 人名）很常见，会被整篇丢掉。
+        # 改成统计占比：注释/代码行占前 40 行的一半以上才算脚本。
+        head_lines = [ln for ln in head.split("\n") if ln.strip()][:40]
+        if head_lines:
+            code_n = sum(
+                1 for ln in head_lines
+                if re.match(r"^\s*(?:--\s|//|local\s+\w+\s*=|function\s|def\s|#include|end\s*$|return\b)", ln)
+                or re.match(r"^\s*[{}()\[\];]\s*$", ln))
+            if code_n / len(head_lines) >= 0.5:
+                return []
         # 整篇是合法 JSON 的（配置 / 版本清单 / 序列化数据）整块跳过，
         # 逐行筛会把每个字符串值都当台词
+        # 只有**整篇**能 json.loads 成功才算配置（A6 P2-5）。
+        # 旧条件 `'":' in head` 太宽：台词里出现 `He said: "` 就会被拖去
+        # 试 loads，虽然失败后继续，但白跑一次；更糟的是某些带花括号的
+        # 剧本首字符是 `{`，也会被这条命中。
         stripped = text.strip()
-        if stripped[:1] in ("{", "[") or '":' in head or '":' in stripped[:200]:
+        if stripped[:1] in ("{", "[") and len(stripped) > 2:
             try:
                 json.loads(stripped)
                 return []
@@ -1802,6 +1907,7 @@ class VXAceAdapter(EngineAdapter):
         from . import vxace
 
         ddir = self.source_dir(root)
+        _real_data_dir = self._data_dir(root)
         if ddir.name == "_bak_data":
             log("  从原始快照读取（_bak_data），保证不重复翻译已译内容")
 
@@ -1837,7 +1943,15 @@ class VXAceAdapter(EngineAdapter):
                 "dst": "",
                 "kind": kind,
                 "who": "",
-                "file": f"Data/{loc[1]}.rvdata2",
+                # `file` 必须是**相对于游戏根的真实路径**（A6 P2-7）。
+                # 旧实现写死 `Data/<name>.rvdata2`，但 `_data_dir()` 明确
+                # 允许三种落点（`Data/`、`data/`、解包多拼一层的
+                # `Data/Data/`）。写死之后，外部流程（缓存 key、按 file
+                # 归组的回填、用户按 path 定位）全部指到不存在的文件上。
+                # 用 `_data_dir()`（写回的目标）而不是 `ddir`（可能是
+                # `_bak_data` 快照）—— 两者目录名不同，混用会得到
+                # `_bak_data/Actors.rvdata2` 这种回填时打不开的路径。
+                "file": (_real_data_dir.relative_to(root) / f"{loc[1]}.rvdata2").as_posix(),
                 "loc": list(loc),
             })
         if skipped:

@@ -190,16 +190,23 @@ def looks_like_text(s: str) -> bool:
 
     # 含 CJK 的直接算文本：日文/中文原文本来就没有空格，
     # 用「至少两个词」的规则会把整片对话漏掉。
+    #
+    # 审计 A7 C12：原来写的是 `"\udc00" <= c <= "\udc7f"`，那是 UTF-8
+    # **低代理项**区间（正常 str 里根本不会出现），误当成「CJK 兼容区」。
+    # 真正的兼容表意文字是 U+F900–U+FAFF，外加扩展 B 的 U+2F800–U+2FA1F。
+    # 少了它，「﨑」「髙」这类兼容汉字开头的台词会被判成非文本而漏扫。
     has_cjk = any(
         "\u3040" <= c <= "\u30ff"      # 平假名 / 片假名
         or "\u3400" <= c <= "\u9fff"   # CJK 统一汉字
-        or "\udc00" <= c <= "\udc7f"   # 兼容区
+        or "\uf900" <= c <= "\ufaff"   # CJK 兼容表意文字
+        or "\U0002f800" <= c <= "\U0002fa1f"   # CJK 兼容表意文字补充
         or "\uff66" <= c <= "\uff9f"   # 半角片假名
         for c in s
     )
     cjk_cnt = sum(
         1 for c in s
         if "\u3040" <= c <= "\u30ff" or "\u3400" <= c <= "\u9fff"
+        or "\uf900" <= c <= "\ufaff" or "\U0002f800" <= c <= "\U0002fa1f"
     )
     if has_cjk and cjk_cnt >= 1:
         # 只要有一个中日文字符就算文本。

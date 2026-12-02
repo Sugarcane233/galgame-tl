@@ -65,6 +65,29 @@ STRONG_RE = re.compile(
         r"(i\s+must\s+(decline|refuse))",
     ]), re.I)
 
+# 日文拒绝语（A0-13）。SYSTEM_BASE 是「日译中」，日文源文本下模型也用
+# 日文拒绝 —— 旧表只认中英文，`申し訳ありませんが、お応えできません。`
+# 会被当成译文原样落缓存，游戏里就显示这句道歉。
+#
+# 判据必须带**完整拒绝结构**，不能只看「申し訳ありません」：
+# 游戏角色真的会说「申し訳ありません、遅れました」。所以要求
+# 「道歉 + できません/できかねます/見送らせて」，或者本身是
+# 「お応えできません」这类元话语句式，再或者带「ポリシー/センシティブ」
+# 这种平台话术词。
+_JP_REFUSAL_RE = re.compile(
+    r"(申し訳(?:ありません|ございません)[^。\n]{0,40}?"
+    r"(?:できません|できかねます|いたしかねます|見送らせて|控えさせて|お断り))"
+    r"|((?:お応え|お答え|ご回答)(?:は)?(?:できません|できかねます|いたしかねます))"
+    r"|((?:センシティブ|不適切|有害)な?(?:内容|表現|リクエスト|入力|テキスト))"
+    r"|((?:ポリシー|ガイドライン|利用規約)に(?:違反|反し|抵触))"
+    r"|(リクエストに(?:お応え|お答え)できません)"
+)
+# 日文元话语：和上面的句式共现时，才更像平台话术而不是台词
+_JP_META_RE = re.compile(
+    r"(リクエスト|入力|翻訳|テキスト|プロンプト|コンテンツ|内容|"
+    r"お応え|お答え|ご要望|生成)")
+
+
 # 上游网关的固定审核话术。这是**平台回的话**，不是模型在翻译，
 # 所以单独判，不参与「强弱信号 + 元话语」那套（那套是给模型自己
 # 说「我不能」准备的）。
@@ -107,18 +130,6 @@ REFUSAL_SHAPE_RE = re.compile(
     re.I)
 
 
-def _len_ratio_ok(text: str, src: str) -> bool:
-    """译文长度是否像个译文。
-
-    拒绝语通常很短（「抱歉，我无法协助处理这个请求。」约 15 字），
-    而一句台词原文 40 字符译成中文也有 15~25 字。所以比例不是绝对判据，
-    只用来看"极短 + 原文不短"这一种情况。
-    """
-    if not src:
-        return True
-    return len(text) >= max(4, len(src) * 0.12)
-
-
 def _is_rate_limited(exc: Exception) -> bool:
     """判断异常是不是限流/额度用尽。
 
@@ -159,19 +170,33 @@ def _is_unauthorized(exc: Exception) -> bool:
 
 
 def _reset_ts(exc: Exception) -> float:
-    """从限流错误里扒出「几点重置」，转成时间戳。扒不到返回 0。
+    """从限流错误里扒出「几点重置」，转成 epoch 时间戳。扒不到返回 0。
 
     上游写的是 `将在 2026-11-28 22:02:13 UTC+8 重置`。这个时间可能是
     几个小时后，**不能用来 sleep**，但可以用来判断这个模型值不值得再试：
     到点了就自动解除标记。
+
+    **必须按串内的 `UTC±n` 算偏移**（审计 A1 P2-3）：主机不在 UTC+8 时
+    把「UTC+8 22:02」当本机本地时间解析，整体偏 8 小时 —— 该模型要么被
+    判成「已复活」立刻反复撞 429（放大限流），要么被判死到第二天而长期
+    不再尝试。串里没有偏移才退回「按本机本地时区解释」。
     """
     s = str(exc)
-    m = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})", s)
+    m = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})"
+                  r"(?:\s*UTC\s*([+-]\d{1,2})(?::?(\d{2}))?)?", s)
     if not m:
         return 0.0
     try:
         import datetime as _dt
         dt = _dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S")
+        off = m.group(3)
+        if off:
+            hours = int(off)
+            mins = int(m.group(4) or 0)
+            if hours < 0:
+                mins = -mins
+            dt = dt.replace(tzinfo=_dt.timezone(
+                _dt.timedelta(hours=hours, minutes=mins)))
         return dt.timestamp()
     except Exception:
         return 0.0
@@ -196,6 +221,13 @@ def looks_like_refusal(text: str, src: str = "") -> bool:
     # 误伤概率比 STRONG_RE 里的宽泛词还低。
     if _UPSTREAM_REFUSAL_RE.search(t):
         return True
+
+    # 1.6) 日文拒绝：必须带完整拒绝结构（见 _JP_REFUSAL_RE 的注释）。
+    # 单独一个「対応できません」在游戏 UI 台词里很常见，所以这里要求
+    # 元话语共现、或者串本身很短且是明确的「お応えできません」句式。
+    if _JP_REFUSAL_RE.search(t):
+        if _JP_META_RE.search(t) or len(t) <= 60:
+            return True
 
     # 2) 强信号直接定案
     if STRONG_RE.search(t):
@@ -368,17 +400,24 @@ class Backend:
         return self._active_model or self.model
 
     def _model_candidates(self) -> list[str]:
-        """按当前偏好排出的候选模型：主模型，然后是没被判定为耗尽的备胎。"""
+        """按当前偏好排出的候选模型：存活的主模型 → 当前模型 → 其它备胎。
+
+        主模型也参与排序（审计 A1 P2-12）：旧实现用 `m == self.model`
+        把它从备胎里排除，于是一旦被 429 标死就**永远回不来** —— 配额
+        恢复后本轮仍一直跑 fallback，日志与实际使用模型不符，只有下次
+        启动的 `probe_route()` 才可能切回。现在主模型的 `until` 一到期
+        就重新排第一位，下一次 `chat()` 成功后会把 `_active_model` 切回去。
+        """
         now = time.time()
-        out = [self.current_model()]
-        for m in self.model_fallbacks:
-            if m == self.model or m in out:
+        out: list[str] = []
+        for m in (self.model, self.current_model()) + tuple(self.model_fallbacks):
+            if not m or m in out:
                 continue
             until = self._model_dead.get(m, 0)
             if until and until > now:
                 continue
             out.append(m)
-        return out
+        return out or [self.model]
 
     def _lock_for_models(self):
         import threading
@@ -394,11 +433,19 @@ class Backend:
         返回 True 表示已经换到另一个模型，调用方应该直接重试。
         """
         with self._lock_for_models():
-            self._model_dead[model] = until or (time.time() + 1800)
-            cands = self._model_candidates()
-            if len(cands) <= 1:
+            now = time.time()
+            # until 做上下界钳制（A1 P2-3）：扒到的时间戳若因时区/解析
+            # 变成过去，模型会被立刻判「复活」而反复撞 429；若变成几年后，
+            # 这个模型就永久作废。60s ~ 7 天是实测能覆盖的合理区间。
+            until = until or (now + 1800)
+            self._model_dead[model] = min(max(until, now + 60),
+                                          now + 7 * 86400)
+            # 已经排除刚标死的那个模型，不能再用 cands[1] —— 那样会跳过
+            # 一个本来可用的备胎。
+            cands = [m for m in self._model_candidates() if m != model]
+            if not cands:
                 return False
-            self._active_model = cands[1]
+            self._active_model = cands[0]
             return True
 
     def describe_routing(self) -> str:
@@ -528,7 +575,14 @@ class Backend:
         if self.key:
             req.add_header("Authorization", "Bearer " + self.key)
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            raw = r.read().decode("utf-8", "replace")
+            body = r.read()
+        # **必须 strict 解码**（A1 P2-2）：`errors="replace"` 把非 UTF-8
+        # 字节静默变成 U+FFFD，再当译文写进缓存，游戏里就是一串 �。
+        # 解不出来按可重试错误抛出，让上层记 last_err 重来。
+        try:
+            raw = body.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise RuntimeError(f"响应不是合法 UTF-8（{e}），按可重试错误处理") from e
         data = json.loads(raw)
         if "choices" in data:
             return data["choices"][0]["message"]["content"]
@@ -698,13 +752,59 @@ _SEQ_RX = re.compile(rf"⟦S(\d+)[{_PH_CLOSE}]")
 # 打回（42 字固定拒绝语），一句都拿不到。实测这个游戏 7.4% 的句子含这类词，
 # 批 20 → 79% 的批被连坐，全部掉进 NVIDIA（单批 88 秒），速度从 25 句/秒
 # 掉到 0.7 句/秒。所以先把这类句子挑出来直接送 NVIDIA，别让它污染干净的批。
+# 英文词表之外**必须有日文词**（审计 A0-12）：SYSTEM_BASE 明写「日译中」，
+# 日文源文本里的性描写一个都命中不了，预分流形同虚设，含性描写的句子
+# 继续混在干净批里被整批连坐。
+#
+# 但日文词的单字歧义比英文大得多：「感じる」在日常台词里满大街，
+# 裸词加进去会让命中率从 8% 飙到 30%+，脏句批反而拖垮速度。所以
+# 一律用能锁定性语境的形态（感じ(る|て|ちゃ) 只在裸「感じる」时才算，
+# 舐め 要带后续假名）。
 _NSFW_RX = re.compile(
     r"\b(fuck|fucked|fucking|fucker|cock|cocks|pussy|pussies|cum|cumming|"
     r"sperm|penis|vagina|clit|clits|nipple|nipples|boobs?|tits|titties|"
     r"orgasm|orgasms|orgasmic|sexual|intercourse|masturbat\w*|horny|aroused|"
     r"naked|nude|slut|sluts|whore|whores|anal|anus|butt|butts|ass|asses|"
     r"lewd|moan|moans|moaning|thrust|thrusting|stroke|stroking|"
-    r"crotch|groin|erection|erect|penetrat\w*|climax)\b", re.I)
+    r"crotch|groin|erection|erect|penetrat\w*|climax)\b"
+    r"|(セックス|エッチ|えっち|挿れ|挿入|犯され|犯す|喘ぎ|喘ぐ|絶頂|"
+    r"オーガズム|乳首|ペニス|チンポ|ちんぽ|おちんちん|膣|まんこ|精液|射精|"
+    r"中出し|フェラ|パイズリ|手コキ|オナニー|自慰|発情|勃起|"
+    r"舐め(?:る|て|られ|ろ)|濡れ(?:る|て|た)|喘(?:ぎ|ぐ|いで)|"
+    r"感じちゃ|イかせ|イっちゃ|淫ら|淫魔|妊娠させ)", re.I)
+
+
+# NVIDIA 单条请求的字符预算：bolt-e4b 是 4B 小模型，超了就会把 JSON
+# 数组输出到一半被截断，整批作废（A0-14）。
+_NV_LIMIT = 600
+
+
+def _split_long_text(s: str, limit: int = _NV_LIMIT) -> list[str]:
+    """把超长台词按标点切成 <= limit 的段（A0-14）。
+
+    切点只在句读标点/换行处，字符集里不含 `\\` `[` `]` `{` `}`，
+    所以不会把控制码（`\\c[21]`）或术语占位符拦腰截断。
+    """
+    if len(s) <= limit:
+        return [s]
+    parts: list[str] = []
+    cur = ""
+    for ch in s:
+        cur += ch
+        if len(cur) >= limit and ch in "。！？…，、；：\n \u3000":
+            parts.append(cur)
+            cur = ""
+    if cur:
+        parts.append(cur)
+    out: list[str] = []
+    for p in parts:
+        # 一整段没有任何标点：只能硬切，宁可语序略断也别让整句被截断丢掉
+        while len(p) > limit:
+            out.append(p[:limit])
+            p = p[limit:]
+        if p:
+            out.append(p)
+    return out or [s]
 
 
 def _unchanged(src: str, dst: str) -> bool:
@@ -797,6 +897,23 @@ def _decode_seq(outs: list[str], n: int) -> tuple[list[str], int]:
             dst[idx] = clean
             n_tagged += 1
     return dst, n_tagged
+
+
+def _read_disk_cache(path: str) -> dict:
+    """只读地取盘上的缓存，任何异常都返回 `{}`（不备份、不报错）。
+
+    给 `_save_cache()` 的多进程 merge 用（A0-16 / A1 P2-13）。另一个进程
+    可能正在 `os.replace`，但 replace 是原子的：读到的要么是旧的完整文件、
+    要么是新的完整文件，不会读到半截。
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)}
 
 
 def _load_cache(path: Optional[str], log=None) -> dict:
@@ -915,12 +1032,57 @@ def _salvage_prefix(text: str) -> list[str]:
             out.append(json.loads('"' + raw + '"'))
         except Exception:
             out.append(raw)
-        # 确认后面跟的是逗号或 ]，否则说明引号配对错乱，停手
-        while i < n and t[i] in " \t\r\n":
-            i += 1
-        if i < n and t[i] == "]":
-            break
+        # 闭合引号后必须紧跟 `,` 或 `]`（A1 P2-5）。
+        # 旧实现只判 `]`，`"a" "b"` 这种缺逗号的输出会把两个元素都收下，
+        # 长度与原文对不上，后面 zip 对齐整体错位。
+        j = i
+        while j < n and t[j] in " \t\r\n":
+            j += 1
+        if j >= n:
+            break                      # 已到末尾，这条算完整
+        if t[j] == "]":
+            break                      # 数组收尾，这条已收下
+        if t[j] != ",":
+            break                      # 缺逗号 / 跟说明文字：引号已错乱，停手
+        i = j + 1
     return out
+
+
+def _find_json_array(t: str) -> Optional[str]:
+    """找出文本里**最外层**的 JSON 数组片段，跳过字符串内的方括号。
+
+    旧实现 `re.search(r"\\[(?:.|\\n)*\\]")` 是贪婪的（A0-18）：模型在
+    数组后面补一句 `另：[注]` 时会把尾巴一起吞进来。改成非贪婪同样不行 ——
+    数组元素里本来就有 `]`（RPG Maker 的 `\\c[21]`、术语占位符 `⟨G0⟩`），
+    非贪婪会在第一个 `]` 就停，把合法数组切碎。
+    所以做括号配对：只在字符串外计数，深度回到 0 立刻收尾。
+    """
+    start = -1
+    depth = 0
+    in_str = False
+    esc = False
+    for i, c in enumerate(t):
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if start >= 0 and c == '"':
+            in_str = True
+            continue
+        if c == "[":
+            if start < 0:
+                start = i
+                depth = 0
+            depth += 1
+        elif c == "]" and start >= 0:
+            depth -= 1
+            if depth <= 0:
+                return t[start:i + 1]
+    return None
 
 
 def _extract_json_array(text: str) -> list[str]:
@@ -943,9 +1105,9 @@ def _extract_json_array(text: str) -> list[str]:
     t = text.strip()
     # 去 markdown 围栏
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.M).strip()
-    m = re.search(r"\[(?:.|\n)*\]", t)
-    if m:
-        t = m.group(0)
+    arr = _find_json_array(t)
+    if arr:
+        t = arr
     for attempt in range(3):
         try:
             data = json.loads(t, strict=False)
@@ -1063,7 +1225,23 @@ class Translator:
         with self._lock:
             snap = dict(self.cache)
         with self._save_lock:
-            tmp = f"{self.cache_path}.{os.getpid()}.tmp"
+            # 多进程（batch_run.sh 并发跑同一个 cache_path）各自 os.replace，
+            # 后完成者会把先完成者的整批译文覆盖掉（A0-16 / A1 P2-13）。
+            # 写前重读盘、把「盘上有而本进程没有」的键补进来；同键时保留
+            # 本进程的值（它更新），这样谁的译文都不会被整批丢掉。
+            disk = _read_disk_cache(self.cache_path)
+            if disk:
+                with self._lock:
+                    for k, v in disk.items():
+                        self.cache.setdefault(k, v)
+                snap = dict(snap)
+                base = dict(disk)
+                base.update(snap)
+                snap = base
+            # tmp 名加线程 id：同进程多线程虽被 _save_lock 串行化，
+            # 但另一个进程的 pid 复用仍然可能撞名。
+            tmp = (f"{self.cache_path}.{os.getpid()}."
+                   f"{threading.get_ident()}.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(snap, f, ensure_ascii=False)
             os.replace(tmp, self.cache_path)
@@ -1094,6 +1272,10 @@ class Translator:
         for attempt in range(self.max_escalate):
             if not remaining:
                 break
+            # 每轮开始清空（A1 P2-7）：旧实现沿用上一轮的 last_err，
+            # 最后一轮 deferred 时日志报的是「glm 接手」这种旧原因，
+            # 掩盖了本轮真正失败的理由。
+            last_err = ""
             rounds = attempt + 1
             enc, per_line = [], []
             for s in remaining:
@@ -1320,7 +1502,9 @@ class Translator:
         # 阈值必须 >= batch_size，否则整批全灭时（remaining 还是 20 句）这一步
         # 根本不会触发，恰恰是最该救的情况漏掉了。
         if remaining:
-            for s_ in list(remaining)[:24]:
+            # 上限必须跟着 batch_size 走（A0-17）：硬编码 24 时，
+            # batch_size > 24 剩下的句子这一层直接被跳过。
+            for s_ in list(remaining)[:max(24, self.batch_size)]:
                 got = self._translate_one(s_, ctx)
                 if got:
                     done_map[s_] = got
@@ -1360,8 +1544,25 @@ class Translator:
         包装成 BatchResult 是为了和 translate_batch 的回收逻辑一致：
         缓存逐条落、统计逐条加、失败进 deferred。
         """
-        pairs = self._translate_nv(srcs, ctx)
-        pairs = [(s, d) for s, d in pairs]
+        # 单句超过字符预算时按标点切成多段、逐段送 NV 再拼回（A0-14）。
+        # bolt-e4b 是 4B 小模型，一条 600+ 字符的台词会让它输出到一半被
+        # 截断，整句直接作废；切开后每段都能完整返回。
+        seg_of: dict[str, list[str]] = {}
+        flat: list[str] = []
+        for s in srcs:
+            segs = _split_long_text(s)
+            seg_of[s] = segs
+            flat.extend(segs)
+        got = dict(self._translate_nv(flat, ctx))
+        pairs: list[tuple[str, str]] = []
+        for s in srcs:
+            segs = seg_of[s]
+            if len(segs) == 1:
+                pairs.append((s, got.get(s, "")))
+                continue
+            parts = [got.get(x, "") for x in segs]
+            # 任一段没翻成，整句算失败（交给谷歌兜底），不拼半句
+            pairs.append((s, "".join(parts) if all(parts) else ""))
 
         # NVIDIA 也会 503 / 429 / 输出被截断（bolt-e4b 是 4B 小模型，长台词
         # 一多就吐不完 JSON）。这批句子本来就已经被大模型拉黑，如果这里
@@ -1424,27 +1625,32 @@ class Translator:
                 self.stats["nv_failed"] += len(srcs)
             self.log(f"  [NVIDIA] 全部兜底模型都失败: {err[:100]}")
             return [(s, "") for s in srcs]
-        outs = res.lines[:len(enc)]
-        with self._lock:
-            self.stats["nv_used"] += len(outs)
-        if len(outs) < len(enc):
-            self.log(f"  [NVIDIA] 只返回 {len(outs)}/{len(enc)} 条")
-        # 按序号归位，不靠数组顺序；模型不配合时退回 zip 对齐。
-        dst_seq, n_tagged = _decode_seq(outs, len(srcs))
+        # 先按序号归位、再截断（A1 P2-4）：模型常把上下文也译了，多出来的
+        # 条目若排在数组前面，旧实现 `lines[:len(enc)]` 会把后段真正带序号的
+        # 条目整段切掉，对应位置留空。
+        outs_all = list(res.lines)
+        dst_seq, n_tagged = _decode_seq(outs_all, len(srcs))
+        out: list[tuple[str, str]] = []
         if n_tagged:
-            out = []
             for i, got in enumerate(dst_seq):
                 if not got:
                     out.append((srcs[i], ""))
                     continue
                 st, gt = per_line[i]
                 out.append((srcs[i], finalize_one(srcs[i], got, st, gt)))
-            return out
-        out = []
-        for s, got, (st, gt) in zip(srcs, outs, per_line):
-            out.append((s, finalize_one(s, got, st, gt)))
-        for s in srcs[len(out):]:
-            out.append((s, ""))
+        else:
+            outs = outs_all[:len(enc)]
+            if len(outs) < len(enc):
+                self.log(f"  [NVIDIA] 只返回 {len(outs)}/{len(enc)} 条")
+            for s, got, (st, gt) in zip(srcs, outs, per_line):
+                out.append((s, finalize_one(s, got, st, gt)))
+            for s in srcs[len(out):]:
+                out.append((s, ""))
+        # 只统计**真拿到译文**的条数（A0-15）：把空串/原样返回也计成
+        # nv_used，会把「NVIDIA 兜底 3200 句」这种虚高数字印到结果面板。
+        used = sum(1 for _s, d in out if d)
+        with self._lock:
+            self.stats["nv_used"] += used
         return out
 
     def _translate_gf(self, srcs: list[str], ctx: dict) -> list[tuple[str, str]]:
@@ -1615,7 +1821,9 @@ class Translator:
                     else:
                         continue
                 dst_seq, n_tagged = _decode_seq(outs, len(g))
-                src_outs = dst_seq if n_tagged else outs
+                # 模型整批删掉序号时退回 zip 对齐，但要先剥残留序号（A0-11）：
+                # ⟦S20⟧ 这种越界序号 `restore()` 认不出来，会原样写进游戏。
+                src_outs = dst_seq if n_tagged else [strip_seq(o) for o in outs]
                 for src, got, (st, gt) in zip(g, src_outs, per_line):
                     text = finalize_one(src, got, st, gt)
                     if text:
@@ -1680,7 +1888,8 @@ class Translator:
             return out
         out = []
         for s_, got, (st, gt) in zip(srcs, outs, per_line):
-            out.append((s_, finalize_one(s_, got, st, gt)))
+            # 无序号分支同样先剥残留序号（A0-11）
+            out.append((s_, finalize_one(s_, strip_seq(got), st, gt)))
         return out
 
     @staticmethod
@@ -1696,6 +1905,33 @@ class Translator:
         if len(outs) == n:
             return outs
         if len(outs) > n:
+            # **不能盲截尾部**（A0-10）：模型多吐的常是「上一批的残留」，
+            # 插在数组前面，`outs[:n]` 会把真正的第 19 句（带 ⟦S19⟧）切掉，
+            # 序号归位后那一格永久留空。有序号就按序号落位成等长列表
+            # （空串占位，调用方会把这些位置当"还没翻"重试）。
+            if any(_SEQ_RX.search(o or "") for o in outs):
+                # 重复序号取**最后**一次出现的：多吐出来的残留项通常插在
+                # 数组前面（重复 S0），真正的 S0..S(n-1) 在后面。
+                dst = [""] * n
+                seen = 0
+                for got in outs:
+                    m = _SEQ_RX.search(got or "")
+                    if not m:
+                        continue
+                    idx = int(m.group(1))
+                    if 0 <= idx < n:
+                        clean = strip_seq(got)
+                        if clean.strip():
+                            if not dst[idx]:
+                                seen += 1
+                            dst[idx] = clean
+                if seen >= n:
+                    return dst
+                # 序号没覆盖满：保留尾部 n 条，前部的残留项被挤掉
+                tail = outs[-n:]
+                if sum(1 for o in tail if (o or "").strip()) >= n:
+                    return tail
+                return dst
             return outs[:n]
         return None
 
@@ -1760,23 +1996,45 @@ class Translator:
                      f"（约 {100 * len(hot) / total:.1f}%）")
 
         # 三元组第三个元素标记「这批是脏句，直接走 NVIDIA」
-        batches = [(cool[i:i + self.batch_size],
-                    ctx_of.get(cool[i], {}), False)
-                   for i in range(0, len(cool), self.batch_size)]
+        # 同一批只用同一「文件:标签」的句子（审计 A1 P2-6）。
+        # 旧实现整批 20 句共用第 1 句的 label/before/after，跨场景的句子
+        # 拿到别人的上下文，指代和语气被带偏 —— SYSTEM_BASE 第 4 条
+        # 「语气人称口癖与说话人一致」就失去依据。
+        by_label: dict[str, list[str]] = {}
+        label_order: list[str] = []
+        for s_ in cool:
+            lb = (ctx_of.get(s_) or {}).get("label", "")
+            if lb not in by_label:
+                by_label[lb] = []
+                label_order.append(lb)
+            by_label[lb].append(s_)
+        batches = []
+        for lb in label_order:
+            lst = by_label[lb]
+            for i in range(0, len(lst), self.batch_size):
+                sub = lst[i:i + self.batch_size]
+                batches.append((sub, ctx_of.get(sub[0], {}), False))
         # 脏句按「总字符数」分批而不是固定条数：bolt-e4b 是 4B 小模型，
         # 20 条长台词会让它的 JSON 数组输出到一半被截断（解析失败 → 退回
         # 88 秒/批的 ultra，整条链路就废了）。按 600 字符切，短句自然多装、
         # 长句自然少装，不会再撞截断。
         limit = 600
-        chunks, cur, cur_len = [], [], 0
-        for s_ in hot:
-            if cur and cur_len + len(s_) > limit:
+        chunks: list[list[str]] = []
+        # 同一块只装同一「文件:标签」的句子（A1 P2-6 的后半条）：
+        # 脏句块也共用 c[0] 的上下文，跨场景混装会把别人的说话人带进去。
+        for lb in dict.fromkeys(
+                (ctx_of.get(x) or {}).get("label", "") for x in hot):
+            cur, cur_len = [], 0
+            for s_ in hot:
+                if (ctx_of.get(s_) or {}).get("label", "") != lb:
+                    continue
+                if cur and cur_len + len(s_) > limit:
+                    chunks.append(cur)
+                    cur, cur_len = [], 0
+                cur.append(s_)
+                cur_len += len(s_)
+            if cur:
                 chunks.append(cur)
-                cur, cur_len = [], 0
-            cur.append(s_)
-            cur_len += len(s_)
-        if cur:
-            chunks.append(cur)
         batches += [(c, ctx_of.get(c[0], {}), True) for c in chunks]
 
         def run_one(item):

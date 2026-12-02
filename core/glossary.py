@@ -47,6 +47,9 @@ KANJI_NAME_RE = re.compile(
     r"([一-龥]{2,4})(?=さん|ちゃん|君|くん|様|さま|殿|先生|先輩|先辈|っち)")
 # 拉丁名：首字母大写，至少 3 个字母，前后不是字母。
 LATIN_NAME_RE = re.compile(r"(?<![A-Za-z])([A-Z][a-z]{2,15})(?![A-Za-z])")
+# 归一化之后的形状校验（审计 A2 P2-8）：候选统计先把词写成 `Simon` 再看形状，
+# 这样原文里的 SIMON / simon / Simon 都能进同一格；全大写的名字不再漏收。
+_LATIN_NAME_ONLY_RE = re.compile(r"^[A-Z][a-z]{2,15}$")
 # 任意拉丁词（含全小写），用来统计大小写形态。
 _LATIN_WORD_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]{3,20}(?![A-Za-z])")
 # 普通名词在句中会小写出现（"the king"），专有名词基本不会（"King Simon"）。
@@ -158,7 +161,26 @@ _DEF_NAME_RE = re.compile(
     r'^\s*define\s+\w+\s*=\s*["\']([^"\']{1,24})["\']\s*$', re.M)
 
 
-def scan_character_defs(root: Path, engine: str) -> list[str]:
+def _read_text_local(p: Path) -> tuple[str, str]:
+    """按统一口径读本地文本，返回 (正文, 实际使用的编码)。
+
+    审计 A2 P2-10：旧代码各处编码口径不一 —— 有的严格 utf-8（BOM / cp932
+    片段直接抛），有的 `errors="replace"`（坏字节变成 U+FFFD 静默流进术语
+    候选和译名）。这里统一成「utf-8-sig → cp932 → utf-8/replace」：
+    先吃 BOM，再容忍日文 Windows 导出的 Shift_JIS 源文件，最后才降级替换。
+    调用方拿得到实际编码，就能在替换模式生效时打日志。
+    """
+    raw = p.read_bytes()
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace"), "utf-8/replace"
+
+
+def scan_character_defs(root: Path, engine: str,
+                        log: Optional[Callable[[str], None]] = None) -> list[str]:
     """从源码里抄专有名词的权威定义。
 
     只在 Ren'Py 上有意义（Character 是引擎概念）。RPG Maker 的人名在
@@ -176,9 +198,15 @@ def scan_character_defs(root: Path, engine: str) -> list[str]:
         if parts & {"tl", "cache", "saves", "__pycache__"}:
             continue
         try:
-            txt = p.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+            txt, enc = _read_text_local(p)
+        except Exception as e:
+            # 审计 A2 P2-9：这里原来 `except: continue`，一个读不了的文件
+            # 就等于「这个文件里没有人名定义」，故障和「确实没有」混在一起。
+            if log:
+                log(f"[术语] 读 {p.name} 失败（{type(e).__name__}: {str(e)[:60]}），跳过")
             continue
+        if enc == "utf-8/replace" and log:
+            log(f"[术语] {p.name} 编码无法识别，按 utf-8/replace 读（可能含 U+FFFD）")
         for m in _CHAR_DEF_RE.finditer(txt):
             name = m.group(1).strip()
             # 排除把变量名/插值当名字的写法，如 Character("[mc]")
@@ -256,8 +284,20 @@ def collect_candidates(items: list[dict], min_freq: int = 3,
             w = m.group(0)
             if w not in STOP_KANA:
                 bump(w, "kana")
-        for m in LATIN_NAME_RE.finditer(src):
-            w = m.group(1)
+        # 拉丁名：先归一化成「首大写 + 其余小写」再判形（审计 A2 P2-8）。
+        # 旧实现直接拿 `LATIN_NAME_RE = [A-Z][a-z]{2,15}` 去匹配原文，全大写
+        # 的人名（`SIMON:` 这种说话人标签、全大写喊话 `SIMON!`）一个都吃不到，
+        # 而 `_LATIN_WORD_RE` 虽然匹配到了，`w[:1].islower()` 为 False 也不算
+        # 小写形态 —— 这个名字既不进候选、也不进小写统计，整条线索消失。
+        # 现在只保留「原文首字母大写」这一个信号（句中小写的普通词照旧被挡），
+        # 形状改由归一化后的 `Simon` 判断，SIMON / Simon 合并到同一格。
+        for m in _LATIN_WORD_RE.finditer(src):
+            raw = m.group(0)
+            if not raw[:1].isupper():
+                continue
+            w = raw[:1].upper() + raw[1:].lower()
+            if not _LATIN_NAME_ONLY_RE.match(w):
+                continue
             if w not in STOP_LATIN:
                 bump(w, "latin")
 
@@ -371,17 +411,59 @@ def _pick_samples(items: list[dict], limit: int = 40) -> list[str]:
     return out
 
 
+def _scan_json_object(t: str, start: int) -> str | None:
+    """从 `t[start]`（必须是 `{`）开始做括号配对扫描，返回深度归 0 的那一段。
+
+    审计 A2 P2-1：旧实现用 `t.find("{")` + `t.rfind("}")` 截取，模型在 JSON
+    之后追加解释文字（或一次吐多个对象）时，`t[i:j+1]` 会把中间的废话全包
+    进来 → `json.loads` 失败 → 整片术语静默丢弃。配对扫描只认第一个完整
+    对象，后面的解释文字不影响。
+
+    两个必须跳过的坑：
+    * 字符串字面量里的 `{` / `}` / `[` / `]` 不计深度；
+    * 字符串里的 `\\"` 是转义引号，不能当成字符串结束（否则 `{"a":"x\\"}"}`
+      会被截在错误位置）。
+    """
+    depth = 0
+    in_str = False
+    esc = False
+    for k in range(start, len(t)):
+        ch = t[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[": 
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return t[start:k + 1]
+            if depth < 0:
+                return None      # 括号不配对（多出来的右括号），交给调用方判失败
+    return None                  # 扫到结尾深度都没归 0 → 被截断
+
+
 def _extract_json_obj(text: str) -> dict:
     """从模型输出里抠 JSON 对象。容忍 ```json 包裹和前后废话。"""
     t = (text or "").strip()
     if t.startswith("```"):
         t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
         t = re.sub(r"\s*```$", "", t)
-    i, j = t.find("{"), t.rfind("}")
-    if i >= 0 and j > i:
-        t = t[i:j + 1]
+    i = t.find("{")
+    if i < 0:
+        return {}
+    blob = _scan_json_object(t, i)
+    if not blob:
+        return {}
     try:
-        obj = json.loads(t, strict=False)
+        obj = json.loads(blob, strict=False)
         return obj if isinstance(obj, dict) else {}
     except Exception:
         return {}
@@ -400,7 +482,7 @@ def build(backend, items: list[dict], root: Optional[Path] = None,
     out: dict[str, str] = {}
 
     # 静态定义的人名先行收下（但译名还得靠模型，这里只保证不漏词）
-    chars = scan_character_defs(root, engine) if root else []
+    chars = scan_character_defs(root, engine, log) if root else []
     cands = collect_candidates(items, min_freq=min_freq, top_n=top_n)
     cand_words = [c[0] for c in cands]
     for c in chars:
@@ -424,7 +506,17 @@ def build(backend, items: list[dict], root: Optional[Path] = None,
         except Exception as e:
             log(f"[术语] 第 {idx} 片调用失败：{e}")
             continue
-        terms = _extract_json_obj(raw).get("terms") or []
+        obj = _extract_json_obj(raw)
+        if not obj:
+            # 审计 A2 P2-1：解析失败原来静默变成 0 条，和多片同时失败时的
+            # 「确认 0 条」无法区分。这里把原文头部打出来，能一眼看出是模型
+            # 没输出 JSON、还是被截断了（配对扫描返回 None 就是截断）。
+            log(f"[术语] 第 {idx} 片返回无法解析为 JSON，"
+                f"原文前 200 字：{(raw or '')[:200]!r}")
+        terms = obj.get("terms") or []
+        if not isinstance(terms, list):
+            log(f"[术语] 第 {idx} 片的 terms 不是数组（是 {type(terms).__name__}），跳过")
+            terms = []
         n0 = len(out)
         for t in terms:
             if not isinstance(t, dict):
@@ -480,7 +572,12 @@ def load(path: str | Path, log=None) -> dict[str, str]:
     if not p.exists():
         return {}
     try:
-        txt = p.read_text(encoding="utf-8")
+        # 编码口径统一（审计 A2 P2-10）：旧代码严格 utf-8，带 BOM 或被
+        # 写成 cp932 的术语表直接抛 UnicodeDecodeError，然后被下面的 except
+        # 当成「文件损坏」改名成 .broken —— 一个完好的表被扔掉。
+        txt, enc = _read_text_local(p)
+        if enc == "utf-8/replace" and log:
+            log(f"[术语] {p.name} 编码无法识别，按 utf-8/replace 读（可能含 U+FFFD）")
         obj = json.loads(txt)
     except Exception as e:
         bak = p.with_suffix(p.suffix + ".broken")
@@ -528,6 +625,16 @@ def save(path: str | Path, terms: dict[str, str]) -> None:
     要么是新内容，不会看到半截。
     """
     p = Path(path)
+    # 写前校验（审计 A2 P2-2）：旧实现是 `{str(k): str(v) for ...}`，
+    # 数字 42 被悄悄写成 "42"，None / 0 直接丢条目 —— 读写一个来回术语表
+    # 就被静默改写了。这里不做类型转换，发现脏条目直接报错让人看见。
+    bad = [(k, v) for k, v in terms.items()
+           if not isinstance(k, str) or not k.strip()
+           or not isinstance(v, str) or not v.strip()]
+    if bad:
+        raise ValueError(
+            f"术语表里有 {len(bad)} 条不是「非空字符串 → 非空字符串」，拒绝写入："
+            + ", ".join(f"{k!r}:{v!r}" for k, v in bad[:5]))
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:

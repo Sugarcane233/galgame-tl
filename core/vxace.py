@@ -28,7 +28,14 @@ _RGSS_MAGIC = {
 
 
 def _rgss_magic_key(head: bytes) -> tuple[int, int]:
-    """返回 (版本, magic)。v3 是 *9+3 一次算出，全归档不变。"""
+    """返回 (版本, magic)。v3 是 *9+3 一次算出，全归档不变。
+
+    审计 A7 C7：短头（空文件 / 截断归档）原来直接 `head[7]` / `unpack`，
+    抛 `IndexError` / `struct.error`。长度不足或 magic 不对时返回 (0, 0)，
+    调用方据此当作「空归档」处理。
+    """
+    if len(head) < 12 or head[:8] not in _RGSS_MAGIC:
+        return 0, 0
     ver = head[7]
     raw = struct.unpack("<I", head[8:12])[0]
     if ver == 3:
@@ -91,6 +98,10 @@ def _read_entries(arc: Path) -> list[tuple[bytes, str, int, int, int]]:
     with open(arc, "rb") as f:
         head = f.read(12)
         ver, magic = _rgss_magic_key(head)
+        if not ver:
+            # 短于 12 字节 / magic 不对：不是 RGSS 归档，按空归档处理，
+            # 别再往 struct.unpack 里送（会抛 struct.error 穿透调用方）。
+            return []
         out = []
         while True:
             buf = f.read(16)
@@ -102,11 +113,12 @@ def _read_entries(arc: Path) -> list[tuple[bytes, str, int, int, int]]:
                 size ^= magic
                 key ^= magic
                 nlen ^= magic
-                if off == 0 or nlen > 1024:
-                    break
-            else:
-                if off == 0:
-                    break
+            if not 0 < nlen <= 4096:
+                # 名字长度必须有上限（审计 A7 C7）：v1/v2 原来只判 off==0，
+                # 一个被截断/伪造的 nlen 会让 f.read(nlen) 吃掉巨量内存。
+                break
+            if off == 0:
+                break
             raw = bytearray(f.read(nlen))
             for k in range(nlen):
                 raw[k] ^= (magic >> (8 * (k % 4))) & 0xFF
@@ -527,13 +539,21 @@ def cab_extract_bin() -> Path | None:
 
 
 def _lib_path_for(bin_path: Path) -> str:
-    """cabextract 依赖 libmspack，vendor 时要一起给 LD_LIBRARY_PATH。"""
-    root = bin_path
-    for _ in range(4):
-        cand = root / "usr" / "lib" / "x86_64-linux-gnu"
-        if cand.is_dir():
-            return str(cand)
-        root = root.parent
+    """cabextract 依赖 libmspack，vendor 时要一起给 LD_LIBRARY_PATH。
+
+    审计 A7 C8：起点原来是 **文件** 路径 `.../usr/bin/cabextract`，向上找
+    `usr/lib/x86_64-linux-gnu` 要 4 跳才刚好够，布局多一层就返回 ""，
+    最后 cabextract 报 `libmspack.so.0: cannot open shared object file`。
+    这里从父目录起、放宽到 8 跳，并直接认 vendor 里的 lib 目录。
+    """
+    base = Path(bin_path).resolve()
+    # vendor 常见布局：vendor/cabextract/usr/lib/x86_64-linux-gnu
+    for root in (base.parent, *base.parents):
+        for cand in (root / "usr" / "lib" / "x86_64-linux-gnu",
+                     root / "usr" / "lib",
+                     root / "lib"):
+            if cand.is_dir():
+                return str(cand)
     return ""
 
 
@@ -572,7 +592,10 @@ def extract_installer(exe: Path, dest: Path, log=None) -> tuple[bool, str]:
     if libp:
         import os
         env = dict(os.environ)
-        env["LD_LIBRARY_PATH"] = libp + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        # 追加而不是前置（审计 A7 C8）：前置会让系统其它库优先加载到
+        # vendor 里的旧版本；追加仍能兜住「系统没装 libmspack」的情况。
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = (prev + ":" + libp) if prev else libp
     cmd = [str(binp), "-q", "-d", str(dest), str(exe)]
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=1800, env=env)
@@ -580,7 +603,11 @@ def extract_installer(exe: Path, dest: Path, log=None) -> tuple[bool, str]:
         return False, "解包超时（超过 30 分钟）"
     if r.returncode != 0:
         msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
-        return False, f"cabextract 失败: {msg[:200]}"
+        # 找不到共享库时把库路径状态带出来，否则用户只看到一行 dlerror
+        diag = ""
+        if "shared libraries" in msg or "cannot open shared object" in msg:
+            diag = f"（cabextract={binp}，LD_LIBRARY_PATH={libp or '未设置'}）"
+        return False, f"cabextract 失败: {msg[:200]}{diag}"
     n = sum(1 for _ in dest.rglob("*") if _.is_file())
     if log and n:
         log(f"  解出 {n} 个文件 → {dest}")

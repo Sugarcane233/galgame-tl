@@ -47,8 +47,18 @@ GLOSSARY="$OUT/$NAME.glossary.json"
 CACHE="$OUT/$NAME.cache.json"
 TEXT="$OUT/$NAME.text.json"
 STATUS="$OUT/$NAME.status.txt"
-LOCK="/tmp/galgame-tl_$(echo "$NAME" | tr -cd 'A-Za-z0-9._-').lock"
-RUNLOG="/tmp/galgame-tl_$(echo "$NAME" | tr -cd 'A-Za-z0-9._-').run.log"
+# 锁与运行日志放用户私有目录（P2-12）。以前在全局可写的 /tmp 且名字可预测，
+# 被别人预置成符号链接时 `exec 9>"$LOCK"` 会截断链接指向的任意文件。
+# 现在：私有目录（0700）+ 已存在的符号链接一律拒绝。
+SAFE_NAME="$(echo "$NAME" | tr -cd 'A-Za-z0-9._-')"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/galgame-tl"
+mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR" 2>/dev/null || true
+LOCK="$STATE_DIR/$SAFE_NAME.lock"
+RUNLOG="$STATE_DIR/$SAFE_NAME.run.log"
+if [ -L "$LOCK" ] || [ -L "$RUNLOG" ]; then
+    echo "锁/日志路径是符号链接，拒绝继续: $LOCK" >&2
+    exit 1
+fi
 
 # 想换模型 / 关掉某道兜底，改这行
 GTL_ARGS=(--model deepseek-v4.1-flash --batch 20 --concurrency 4)
@@ -90,7 +100,9 @@ RC=$?
 ELAPSED=$(( $(date +%s) - START ))
 
 # 2) 从日志里抠统计
-grab() { grep -oE "$1 [0-9]+" "$RUNLOG" 2>/dev/null | grep -oE "[0-9]+" | tail -1; }
+# P2-11：以前 `grep -oE "$1 [0-9]+" | grep -oE "[0-9]+" | tail -1` 会把整行里
+# 所有数字都当候选（同一行带多个数字时取错那个）。改成按空格切最后一列。
+grab() { grep -oE "$1 [0-9]+" "$RUNLOG" 2>/dev/null | awk '{print $NF}' | tail -1; }
 TOTAL=$(grab "唯一句子")
 PENDING=$(grab "待翻")
 TRANSLATED=$(grab "译出")
@@ -102,20 +114,33 @@ GFUSED=$(grab "谷歌翻译兜底")
 APPLIED=$(grab "写入")
 
 # 3) 缓存里还剩多少没翻的（这是最准的口径）
+# P2-11：产物不存在以前静默写 MISSING=-1，监控拿 -1 当「不知道」却仍报 done。
+# 现在缺产物直接标 incomplete，缺口不写假值。
 MISSING=-1
-if [ -f "$CACHE" ] && [ -f "$TEXT" ]; then
+ARTIFACTS_OK=1
+[ -f "$CACHE" ] || ARTIFACTS_OK=0
+[ -f "$TEXT" ]  || ARTIFACTS_OK=0
+if [ "$ARTIFACTS_OK" = 1 ]; then
     MISSING=$("$TOOL/.venv/bin/python" - "$CACHE" "$TEXT" <<'PY'
 import json, sys
 try:
     cache = json.load(open(sys.argv[1], encoding="utf-8"))
     items = json.load(open(sys.argv[2], encoding="utf-8"))
     items = items["items"] if isinstance(items, dict) else items
-    srcs = {it.get("src", "") for it in items if it.get("src")}
+    # P2-11：cache 顶层不一定是 dict（旧版本/损坏文件可能是 list），
+    # 直接 set(cache) 会得到一堆无意义元素，必须显式校验。
+    if not isinstance(cache, dict):
+        raise TypeError("cache top-level is not an object: "
+                        + type(cache).__name__)
+    srcs = {it.get("src", "") for it in items
+            if isinstance(it, dict) and it.get("src")}
     print(len(srcs - set(cache)))
-except Exception:
+except Exception as e:
+    print("cache-stat failed: %s" % e, file=sys.stderr)
     print(-1)
 PY
 )
+    [ "$MISSING" = -1 ] && ARTIFACTS_OK=0
 fi
 
 # 4) 状态按退出码区分（审计 P0-4）
@@ -127,6 +152,10 @@ case "$RC" in
     124) STATE=timeout ;;
     *)   STATE=failed ;;
 esac
+# 产物缺失/读不出时，即使 RC=0 也不算 done —— 监控靠 state 决定要不要补跑
+if [ "$STATE" = done ] && [ "$ARTIFACTS_OK" != 1 ]; then
+    STATE=incomplete
+fi
 
 {
     echo "state=$STATE"

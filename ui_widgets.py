@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
@@ -86,16 +87,32 @@ def icon(name: str, color: str = ui_theme.TEXT_DIM, size: int = 24) -> QIcon:
         f'<path d="{path_d}" fill="none" stroke="{color}" stroke-width="1.7" '
         'stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
+    ic = QIcon()
     try:
         os.makedirs(_ICON_DIR, exist_ok=True)
         p = os.path.join(_ICON_DIR, f"{key}.svg")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(svg)
+        # P2-4：先写临时文件再 os.replace。以前直接 open(p,"w") 后立刻
+        # QPixmap(p)，另一个线程/进程读到半截 XML 就得到空 QIcon，而这个
+        # 空图标会被写进 _ICON_CACHE，此后整个进程该图标永远空白。
+        fd, tmp = tempfile.mkstemp(dir=_ICON_DIR, suffix=".svg.tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(svg)
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         pm = QPixmap(p)
-        ic = QIcon(pm) if not pm.isNull() else QIcon()
+        if not pm.isNull():
+            ic = QIcon(pm)
     except Exception:
         ic = QIcon()
-    _ICON_CACHE[key] = ic
+    # 只缓存成功的图标：失败下次调用还能重试，不会永久白板
+    if not ic.isNull():
+        _ICON_CACHE[key] = ic
     return ic
 
 
@@ -116,6 +133,13 @@ class Card(QFrame):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(22, 18, 22, 20)
         outer.setSpacing(0)
+
+        # P2-2：以前 _actions 只在 if title: 分支里创建，无标题卡片
+        # Card("", "") 调 add_action() 必抛 AttributeError。
+        self._actions = QHBoxLayout()
+        self._actions.setSpacing(8)
+        self._has_head = bool(title)
+        self._actions_placed = False
 
         if title:
             head = QHBoxLayout()
@@ -144,9 +168,8 @@ class Card(QFrame):
                 textbox.addWidget(self.subtitle_label)
             head.addLayout(textbox, 1)
 
-            self._actions = QHBoxLayout()
-            self._actions.setSpacing(8)
             head.addLayout(self._actions)
+            self._actions_placed = True
 
             outer.addLayout(head)
             outer.addSpacing(16)
@@ -157,6 +180,11 @@ class Card(QFrame):
         outer.addLayout(self.body)
 
     def add_action(self, w: QWidget):
+        # 无标题卡片没有标题行可挂，动作按钮塞进内容区顶部，至少不会丢
+        if not self._actions_placed:
+            if not self._has_head:
+                self.body.insertLayout(0, self._actions)
+            self._actions_placed = True
         self._actions.addWidget(w)
 
 
@@ -350,6 +378,11 @@ class Sidebar(QWidget):
         self.layout().addWidget(widget)
 
     def select(self, idx: int):
+        # P2-1：越界索引以前只是把按钮全部取消选中，然后照样 emit 一个
+        # 不存在的页号；调用方 list[idx] 直接 IndexError、QStackedWidget
+        # 则静默停在空白页。这里直接拒绝，不发射。
+        if not 0 <= idx < len(self.buttons):
+            return
         for i, b in enumerate(self.buttons):
             b.setChecked(i == idx)
         self.page_changed.emit(idx)

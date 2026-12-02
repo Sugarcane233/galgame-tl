@@ -315,30 +315,87 @@ def _make_letter_icon(title: str, out: Path) -> bool:
 
 def prepare_icon(root: Path, engine: str, title: str, dest_dir: Path,
                  log: Callable[[str], None]) -> tuple[Optional[Path], str]:
-    """把图标落到 dest_dir，返回 (路径, 来源)。来源是 original / generated / 空。"""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    """把图标落到 dest_dir，返回 (路径, 来源)。来源是 original / generated / 空。
+
+    三条失败路径都必须**把半成品删掉**（审计 A4 P2-5）：
+    旧实现在 `.ico` 转换失败时会留下一个 0 字节的 `icon.png`，
+    `prepare_icon` 却返回 `(None, "")` —— 于是 `create()` 不写 `Icon=`，
+    这个残留文件既不被引用也不被删除。更麻烦的是
+    `library.apply_delete()` 只在**整个** `galgame-tl-icons/` 为空时才
+    `rmdir`，一个空壳 `<slug>/icon.png` 就能让整个目录永远收不掉，
+    长期累积一堆空壳。
+    """
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # mkdir 失败（权限/只读盘）原来会直接抛到 `create()`，脚本直调
+        # `create()` 时直接崩；这里降级成「没图标」。
+        log(f"  ! 图标目录建不了（{e}），跳过图标")
+        return None, ""
+
+    out = dest_dir / "icon.png"
+
+    def _fail(msg: str) -> None:
+        """失败清理：删掉可能写了一半的 out + 空目录。"""
+        log(msg)
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _prune_dir(dest_dir)
+
     src = find_icon(root, engine)
     if src is not None:
-        out = dest_dir / "icon.png"
         try:
             if src.suffix.lower() == ".png":
-                shutil.copy2(src, out)
+                # 原子落盘：先 copy 到临时名再 replace，避免留下半截 png
+                tmp = out.with_suffix(".png.tmp")
+                shutil.copy2(src, tmp)
+                os.replace(tmp, out)
                 return out, "original"
             # .ico / .jpg 之类转成 png：.desktop 的 Icon= 只认 png/svg/xpm
             try:
                 from PIL import Image
                 im = Image.open(src).convert("RGBA")
-                im.save(out, "PNG")
+                tmp = out.with_suffix(".png.tmp")
+                im.save(tmp, "PNG")
+                if tmp.stat().st_size <= 0:
+                    raise OSError("生成的 PNG 是 0 字节")
+                os.replace(tmp, out)
                 return out, "original"
             except Exception as e:
-                log(f"  ! 图标 {src.name} 转 PNG 失败（{e}），改用生成图标")
+                _fail(f"  ! 图标 {src.name} 转 PNG 失败（{e}），改用生成图标")
         except Exception as e:
-            log(f"  ! 拷贝图标失败（{e}），改用生成图标")
+            _fail(f"  ! 拷贝图标失败（{e}），改用生成图标")
 
-    out = dest_dir / "icon.png"
     if _make_letter_icon(title, out):
-        return out, "generated"
+        try:
+            if out.stat().st_size > 0:
+                return out, "generated"
+        except OSError:
+            pass
+        _fail("  ! 生成的字母图标是空的")
+    else:
+        _fail("  ! 生成字母图标失败（Pillow 未装？）")
     return None, ""
+
+
+def _prune_dir(dest_dir: Path) -> None:
+    """目录空了就删掉它（一路往上删到 galgame-tl-icons 为止）。"""
+    cur = Path(dest_dir)
+    for _ in range(3):
+        try:
+            if not cur.is_dir() or any(cur.iterdir()):
+                return
+            cur.rmdir()
+        except OSError:
+            return
+        if cur.name == "galgame-tl-icons":
+            return
+        parent = cur.parent
+        if parent.name != "galgame-tl-icons":
+            return
+        cur = parent
 
 
 # ---------------------------------------------------------------- .desktop
@@ -350,6 +407,10 @@ def _exec_arg(a: str) -> str:
     双引号内的 `"`、`` ` ``、`$`、`\\` 要反斜杠转义（freedesktop 规范）。
     注意：不能把整条命令用引号包起来 —— 那样会被当成一个可执行文件名。
     """
+    # `%` 也要处理（审计 A4 P2-6）：freedesktop 把 Exec 里的 `%f` `%u`
+    # `%i` 等当字段码，路径里出现 `%` 会被桌面环境替换成别的东西，
+    # 启动命令直接错。规范要求字面量 `%` 写成 `%%`。
+    a = str(a).replace("%", "%%")
     special = " \t\n\"\\$`"
     if a == "" or any(c in a for c in special):
         esc = (a.replace("\\", "\\\\").replace('"', '\\"')
@@ -365,8 +426,19 @@ def _quote_exec(*args: str) -> str:
 def _desktop_entry(title: str, exec_args: tuple[str, ...], workdir: Path,
                    icon_path: Optional[Path]) -> str:
     def one_line(s: str) -> str:
-        # .desktop 的字符串值不能有裸换行
-        return s.replace("\r", " ").replace("\n", " ").strip()
+        """把任意文本压成合法的 .desktop 字符串值。
+
+        不止是「去掉换行」（审计 A4 P2-6）：freedesktop 的 .desktop 是
+        逐行 `key=value`，值里出现裸换行会把后面内容变成新的键值行；
+        控制字符（`\x00-\x1f`）同样非法；标题里带 `=` 会让解析方
+        （`core/library.py:_desktop_of()` 用 `partition("=")`）截断。
+        """
+        s = str(s or "")
+        # 控制字符 → 空格（\t 也一起，它是合法的但会让某些解析器困惑）
+        s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+        # 换行已被上面覆盖，这里再兜一次不同平台的 \r\n
+        s = s.replace("\r", " ").replace("\n", " ").strip()
+        return s
 
     lines = [
         "[Desktop Entry]",
@@ -375,10 +447,12 @@ def _desktop_entry(title: str, exec_args: tuple[str, ...], workdir: Path,
         f"Name={one_line(title)}",
         f"Comment={one_line('汉化版 · ' + title)}",
         f"Exec={_quote_exec(*exec_args)}",
-        f"Path={workdir}",
+        # Path=/Icon= 也必须过 one_line（审计 A4 P2-6）：
+        # 目录名里带换行会把后面整段变成新键值行，桌面环境直接忽略条目。
+        f"Path={one_line(str(workdir))}",
     ]
     if icon_path is not None:
-        lines.append(f"Icon={icon_path}")
+        lines.append(f"Icon={one_line(str(icon_path))}")
     lines.extend([
         "Terminal=false",
         "Categories=Game;",
@@ -520,7 +594,24 @@ def create(root: Path, det=None, title: str = "",
         log(f"  写入 {dest}")
     except Exception as e:
         res.error = f"写 .desktop 失败: {e}"
+        # 失败时别留半截文件（A4 P2-5 同族：桌面环境会去读它）
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
         return res
+
+    # 生成后回读自校验（审计 A4 P2-6 的收尾）：用 library 的解析器
+    # 过一遍，确认 key=value 没被路径里的怪字符搞坏。解析不出就报错，
+    # 免得用户双击没反应又查不出原因。
+    try:
+        from . import library as _lib
+        parsed = _lib._desktop_of(dest)
+        if not parsed.get("Exec") or not parsed.get("Name"):
+            res.error = ".desktop 生成后回读校验失败（Exec/Name 缺失）"
+            return res
+    except Exception:
+        pass          # 校验本身失败不该阻断正常流程
 
     if also_desktop:
         for d in _desktop_dirs():

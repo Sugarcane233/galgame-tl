@@ -30,6 +30,7 @@ NVIDIA NIM 上的 Nemotron 系列是国外训练的，对虚构作品的露骨�
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -106,8 +107,30 @@ def _credentials_path() -> Path:
     return Path(os.path.expanduser("~/.dsh/.credentials.yaml"))
 
 
-def find_key() -> str:
-    """拿 NVIDIA API key。优先环境变量，其次 DSH 凭据文件里的 refs 段。"""
+def _warn(log, msg: str) -> None:
+    """带来源标识的告警（审计 A2 P2-9）。
+
+    nvfallback 是兜底层，没有 pipeline 那个 log 回调可用；调用方可能传
+    也可能不传。传了就写进 UI 日志，没传就落 stderr —— 不能变成静默。
+    """
+    if log is not None:
+        try:
+            log(msg)
+            return
+        except Exception:
+            pass
+    logging.getLogger(__name__).warning(msg)
+
+
+def find_key(log=None) -> str:
+    """拿 NVIDIA API key。优先环境变量，其次 DSH 凭据文件里的 refs 段。
+
+    审计 A2 P2-9 / P2-10：旧实现有两个静默失败点 ——
+      * `except Exception: return ""` 把「凭据文件读不了」和「没填 key」
+        压成同一个结果，上层只会说「没找到 NVIDIA_API_KEY」；
+      * 严格 utf-8 读文件，带 BOM 或含 GBK 片段的凭据文件直接抛。
+    现在统一 utf-8-sig 优先、替换模式兜底，并且把读取失败的原因交回去。
+    """
     for env in ("NVIDIA_API_KEY", "NVAPI_KEY", "NIM_API_KEY"):
         v = os.environ.get(env)
         if v:
@@ -116,9 +139,16 @@ def find_key() -> str:
     if not p.exists():
         return ""
     try:
-        text = p.read_text(encoding="utf-8")
-    except Exception:
+        raw = p.read_bytes()
+    except OSError as e:
+        _warn(log, f"[NVIDIA] 读凭据文件失败（{type(e).__name__}: {str(e)[:60]}），"
+                  f"按「没有 key」处理")
         return ""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        _warn(log, "[NVIDIA] 凭据文件不是 UTF-8，按 utf-8/replace 读（可能含 U+FFFD）")
+        text = raw.decode("utf-8", "replace")
     for line in text.splitlines():
         if "NVIDIA_API_KEY" in line and ":" in line:
             v = line.split(":", 1)[1].strip().strip("\"'")
@@ -137,7 +167,7 @@ class NVResult:
 
 def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
          key: str = "", max_tokens: int = 8192, temperature: float = 0.2,
-         timeout: int = 300) -> NVResult:
+         timeout: int = 300, log=None) -> NVResult:
     """把一批句子发给 NVIDIA，返回等长译文列表。
 
     ctx 与主流程共用同一个结构（label/before/after），这样兜底翻出来的句子
@@ -145,7 +175,7 @@ def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
 
     不做拒绝检测 —— 这是兜底路径，能拿到 JSON 就用，拿不到由调用方决定。
     """
-    key = key or find_key()
+    key = key or find_key(log)
     if not key:
         return NVResult(False, [], "没找到 NVIDIA_API_KEY")
     ctx = ctx or {}
@@ -214,12 +244,25 @@ def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
     if raw is None:
         return NVResult(False, [], err)
     try:
-        data = json.loads(raw)
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except UnicodeDecodeError:
+        _warn(log, "[NVIDIA] 响应不是合法 UTF-8，按 replace 解码")
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except Exception as e:
+            return NVResult(False, [], f"响应不是 JSON: {e}")
     except Exception as e:
         return NVResult(False, [], f"响应不是 JSON: {e}")
-    ch = (data.get("choices") or [{}])[0]
-    msg = ch.get("message") or {}
+    # 审计 A2 P2-9：非对象响应（上游 502 直接吐字符串）会让下面的
+    # `data.get` 抛 AttributeError，冲出兜底层变成上层异常。
+    if not isinstance(data, dict):
+        return NVResult(False, [], f"响应顶层不是对象（{type(data).__name__}）")
+    choices = data.get("choices")
+    ch = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
     content = msg.get("content") or ""
+    if not isinstance(content, str):
+        content = ""
     finish = ch.get("finish_reason") or ""
     if not content.strip():
         # 推理模型常见：额度全花在 reasoning_content 上，content 是 null。

@@ -16,7 +16,13 @@ from __future__ import annotations
 
 import re
 
-_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+# 覆盖面必须够宽（A1 P2-11）：只收基本区时，扩展 B（𠀀-𪛿，罕用字/异体字）
+# 和兼容补充区的繁体串会被 `has_cjk` 判成「没有汉字」直接跳过转换，
+# 整句保持繁简混排。范围只用于「要不要送 zhconv」的判断，放宽没有副作用。
+_CJK = re.compile(
+    "[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\U00020000-\U0002a6df\U0002a700-\U0002ebef"
+    "\U0002f800-\U0002fa1f]")
 
 _conv = None
 _conv_err = ""
@@ -25,15 +31,27 @@ _conv_err = ""
 def _get():
     """惰性加载 zhconv。装不上就返回 None，调用方降级。"""
     global _conv, _conv_err
-    if _conv is not None or _conv_err:
+    if _conv is not None:
         return _conv
+    # 失败**不能永久缓存**（A1 P2-11）：旧实现 `_conv_err` 一旦设置就再也
+    # 不重试 import，运行时补装 zhconv 后本轮余下所有译文照样不洗。
+    # 这里每次调用重试 import（import 失败有 sys.modules 负缓存，开销很小）。
     try:
+        import importlib
         import zhconv as _z
         _conv = _z
+        _conv_err = ""
     except Exception as e:
         _conv_err = str(e)[:120]
         _conv = None
     return _conv
+
+
+def reset() -> None:
+    """清掉加载失败标记，强制下次重新 import（A1 P2-11）。"""
+    global _conv, _conv_err
+    _conv = None
+    _conv_err = ""
 
 
 def available() -> tuple[bool, str]:
@@ -57,7 +75,11 @@ def to_simplified(s: str) -> str:
         return s
     try:
         return z.convert(s, "zh-cn")
-    except Exception:
+    except Exception as e:
+        # 单条转换失败要有**可查记录**（A1 P2-11）：旧实现静默 return s，
+        # 一批译文繁简混排而日志上一个字都没有，只能靠肉眼发现。
+        global _conv_err
+        _conv_err = f"convert 失败（{type(e).__name__}: {str(e)[:80]}）"
         return s
 
 
@@ -101,6 +123,7 @@ def clean_mapping(mapping: dict[str, str], log=None) -> tuple[dict[str, str], in
     """
     out: dict[str, str] = {}
     changed = 0
+    failed = 0
     for k, v in mapping.items():
         if not isinstance(v, str):
             out[k] = v
@@ -108,7 +131,11 @@ def clean_mapping(mapping: dict[str, str], log=None) -> tuple[dict[str, str], in
         nv = _simplify_outside_ctrl(v)
         if nv != v:
             changed += 1
+        elif has_cjk(v) and _get() is None:
+            failed += 1
         out[k] = nv
     if log and changed:
         log(f"  简体化清洗：{changed}/{len(mapping)} 条含繁体，已转换")
+    if log and failed:
+        log(f"  简体化清洗：{failed} 条含汉字但未转换（{_conv_err}）")
     return out, changed

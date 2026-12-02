@@ -27,17 +27,26 @@ accessToken 会过期（响应里的 `expiresAt`）。过期就用 refreshToken 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
+log = logging.getLogger(__name__)
+
 CN_BASE = "https://www.codebuddy.cn"
-GLOBAL_BASES = ("https://www.workbuddy.ai", "https://www.codebuddy.ai")
+# 审计 A2 P2-3：原来这里写的是两个 base，但 `Account.base` 只取 `[0]`，
+# 第二个（https://www.codebuddy.ai）从来没被请求过一次 —— 主域名故障时
+# global 账号就是全挂，而且没有任何回退。与其留一个永远走不到的死代码，
+# 不如显式只留一个（删除 www.codebuddy.ai：实测该域名的 cert/路由
+# 与 workbuddy.ai 不是同一套，请求会落到 401/404，等于没有回退价值）。
+GLOBAL_BASES = ("https://www.workbuddy.ai",)
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 CLIENT_NAME = "WorkBuddy"
 CLIENT_VERSION = "2.63.2"
@@ -67,6 +76,17 @@ class Account:
     def base(self) -> str:
         return CN_BASE if self.region == "cn" else GLOBAL_BASES[0]
 
+    @property
+    def host(self) -> str:
+        """请求头里用的主机名（审计 A2 P2-3）。
+
+        旧实现 `Origin` / `Referer` 拼的是 vault 里的 `domain`，而上游请求
+        打的是 `base` —— 两者不是同一台主机时身份头对不上，直接 401/403。
+        现在统一从 `base` 取 netloc，`Origin` / `Referer` / `X-Domain`
+        三处必然一致；`domain` 只用来判 region。
+        """
+        return urllib.parse.urlparse(self.base).netloc or self.domain
+
     def expired(self, skew: int = 120) -> bool:
         return bool(self.expires_at) and time.time() > self.expires_at - skew
 
@@ -74,26 +94,50 @@ class Account:
         return f"{self.nickname or self.account_id}（{self.region}）"
 
 
-def _load_one(p: Path) -> Optional[Account]:
+def _load_one(p: Path) -> tuple[Optional[Account], str]:
+    """读一个 vault 文件。返回 (账号, 失败原因)；成功时原因为空串。
+
+    审计 A2 P2-8 / P2-9：旧实现在 `tok` 为空时直接 `return None`，
+    `discover_accounts` 静默跳过 —— 用户看到的是「没有可用账号」，
+    分不清是没登录过还是文件坏了。现在把具体缺哪个字段交回上层汇总。
+    """
     try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    auth = d.get("auth") or {}
-    acc = d.get("account") or {}
+        d = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+    except Exception as e:
+        return None, f"{p.parent.name}/{p.name}: 不是合法 JSON（{type(e).__name__}）"
+    if not isinstance(d, dict):
+        return None, f"{p.parent.name}/{p.name}: 顶层不是对象（{type(d).__name__}）"
+    auth = d.get("auth") if isinstance(d.get("auth"), dict) else {}
+    acc = d.get("account") if isinstance(d.get("account"), dict) else {}
     tok = auth.get("accessToken") or ""
-    if not isinstance(tok, str) or not tok:
-        return None
+    if not isinstance(tok, str) or not tok.strip():
+        return None, f"{p.parent.name}/{p.name}: 缺 auth.accessToken"
+    if not acc:
+        return None, f"{p.parent.name}/{p.name}: 缺 account 段"
+    uid = str(acc.get("uid") or "").strip()
+    if not uid:
+        # 空的 X-User-Id 一定会被上游 401，与其发一个注定失败的请求，
+        # 不如在这里说清楚缺什么。
+        return None, f"{p.parent.name}/{p.name}: 缺 account.uid"
+    domain = str(auth.get("domain") or "").strip()
+    if not domain:
+        domain = "www.codebuddy.cn"
+        log.warning("[wb] %s/%s 缺 auth.domain，按 %s 处理", p.parent.name, p.name, domain)
+    rtok = str(auth.get("refreshToken") or "").strip()
+    if not rtok:
+        # 没有 refreshToken 不代表不能用（token 没过期就能直接打），只提示。
+        log.warning("[wb] %s/%s 缺 auth.refreshToken：accessToken 过期后无法自动续期",
+                    p.parent.name, p.name)
     return Account(
         account_id=str(d.get("accountId") or p.stem),
         nickname=str(acc.get("nickname") or ""),
-        uid=str(acc.get("uid") or ""),
-        domain=str(auth.get("domain") or "www.codebuddy.cn"),
+        uid=uid,
+        domain=domain,
         access_token=tok,
-        refresh_token=str(auth.get("refreshToken") or ""),
+        refresh_token=rtok,
         expires_at=int(auth.get("expiresAt") or 0),
         path=p,
-    )
+    ), ""
 
 
 def discover_accounts() -> list[Account]:
@@ -101,11 +145,23 @@ def discover_accounts() -> list[Account]:
     root = vault_dir()
     out: list[Account] = []
     if not root.is_dir():
+        log.warning("[wb] vault 目录不存在：%s（没登录过 WorkBuddy？）", root)
         return out
-    for p in sorted(root.glob("*/*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-        a = _load_one(p)
+    skipped: list[str] = []
+    try:
+        files = sorted(root.glob("*/*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+    except OSError as e:
+        log.warning("[wb] 扫 vault 失败：%s: %s", type(e).__name__, e)
+        return out
+    for p in files:
+        a, why = _load_one(p)
         if a is not None:
             out.append(a)
+        elif why:
+            skipped.append(why)
+    if skipped:
+        # 一次汇总，不逐条刷屏（审计 A2 P2-8 / P2-9）。
+        log.warning("[wb] 跳过 %d 个 vault 账号：%s", len(skipped), "；".join(skipped[:6]))
     return out
 
 
@@ -113,16 +169,17 @@ def _headers(acc: Account, stream: bool) -> dict:
     def u() -> str:
         return str(uuid.uuid4())
 
+    host = acc.host
     h = {
         "Accept": "text/event-stream" if stream else "application/json",
         "X-Requested-With": "XMLHttpRequest",
-        "Origin": f"https://{acc.domain}",
-        "Referer": f"https://{acc.domain}/",
+        "Origin": f"https://{host}",
+        "Referer": f"https://{host}/",
         "User-Agent": UA,
         "Content-Type": "application/json",
         "X-User-Id": acc.uid,
         "X-No-Enterprise-Id": "1",
-        "X-Domain": acc.domain,
+        "X-Domain": host,
         "X-Product": CLIENT_NAME,
         "X-Agent-Purpose": "conversation",
         "X-IDE-Name": CLIENT_NAME,
@@ -136,6 +193,21 @@ def _headers(acc: Account, stream: bool) -> dict:
         "Authorization": "Bearer " + acc.access_token,
     }
     return h
+
+
+def _decode_json(raw: bytes, where: str) -> object:
+    """上游响应统一解码口径（审计 A2 P2-4 / P2-10）。
+
+    旧实现 `r.read().decode("utf-8")` 是严格模式：响应里夹一个坏字节
+    （代理注入、被截断的多字节序列）就抛 UnicodeDecodeError，整个刷新 /
+    模型目录直接失败。这里先严格 utf-8，失败再 utf-8/replace 并告警，
+    保证「能读到 JSON 就用」，而不是「一个坏字节全丢」。
+    """
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        log.warning("[wb] %s 响应不是合法 UTF-8（%d 字节），按 replace 解码", where, len(raw))
+        return json.loads(raw.decode("utf-8", "replace"))
 
 
 def refresh(acc: Account, timeout: int = 30) -> Account:
@@ -153,17 +225,32 @@ def refresh(acc: Account, timeout: int = 30) -> Account:
             "User-Agent": UA,
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        env = json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        # 审计 A2 P2-4：旧实现不读 HTTPError 的 detail，401/403 和网络故障
+        # 在上层看起来一模一样。
+        detail = e.read()[:400].decode("utf-8", "replace")
+        log.warning("[wb] refresh HTTP %s：%s", e.code, detail)
+        raise RuntimeError(f"refresh HTTP {e.code}: {detail}") from None
+    try:
+        env = _decode_json(raw, "refresh")
+    except Exception as e:
+        raise RuntimeError(f"refresh 响应无法解析（{type(e).__name__}）: {raw[:200]!r}") from None
+    if not isinstance(env, dict):
+        raise RuntimeError(f"refresh 响应不是对象（{type(env).__name__}）")
     if env.get("code") not in (0, None):
         raise RuntimeError(f"刷新失败: {env.get('msg') or env}")
-    data = env.get("data") or {}
+    data = env.get("data")
+    if not isinstance(data, dict):
+        data = {}
     tok = data.get("accessToken") or ""
-    if not tok:
+    if not isinstance(tok, str) or not tok:
         raise RuntimeError("刷新成功但没返回 accessToken，去 WorkBuddy 重新登录")
     out = Account(**{**acc.__dict__})
     out.access_token = tok
-    if data.get("refreshToken"):
+    if isinstance(data.get("refreshToken"), str) and data["refreshToken"]:
         out.refresh_token = data["refreshToken"]
     if isinstance(data.get("expiresIn"), int) and data["expiresIn"] > 0:
         out.expires_at = int(time.time()) + data["expiresIn"]
@@ -190,6 +277,7 @@ def chat_stream(acc: Account, model: str, messages: list[dict],
     except urllib.error.HTTPError as e:
         detail = e.read()[:600].decode("utf-8", "replace")
         raise RuntimeError(f"上游 HTTP {e.code}: {detail}") from None
+    bad_lines = 0
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -201,16 +289,34 @@ def chat_stream(acc: Account, model: str, messages: list[dict],
         try:
             obj = json.loads(data)
         except Exception:
+            bad_lines += 1
+            continue
+        # 审计 A2 P2-4：SSE 的 data 行可能是合法 JSON 却不是对象（上游出错时
+        # 会直接吐一个字符串/数组），旧实现的 `obj.get("usage")` 会抛
+        # AttributeError 冲出 chat_stream，把整个流打成异常。
+        if not isinstance(obj, dict):
+            bad_lines += 1
             continue
         usage = obj.get("usage")
-        if usage:
-            yield "usage", json.dumps(usage)
-        for ch in obj.get("choices") or []:
-            delta = ch.get("delta") or {}
-            if delta.get("reasoning_content"):
-                yield "reasoning", delta["reasoning_content"]
-            if delta.get("content"):
-                yield "content", delta["content"]
+        if isinstance(usage, dict) and usage:
+            yield "usage", json.dumps(usage, ensure_ascii=False)
+        choices = obj.get("choices")
+        if not isinstance(choices, list):
+            continue
+        for ch in choices:
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            rc = delta.get("reasoning_content")
+            if isinstance(rc, str) and rc:
+                yield "reasoning", rc
+            ct = delta.get("content")
+            if isinstance(ct, str) and ct:
+                yield "content", ct
+    if bad_lines:
+        log.warning("[wb] 本次流里有 %d 个 data 行无法解析为 JSON 对象（已跳过）", bad_lines)
     # 把「有没有见到 [DONE]」作为最后一条事件交出去 —— 生成器没法返回值，
     # 上层 `chat()` 要能区分「正常收尾」和「被掐断」。
     yield "done", "1" if saw_done else "0"
@@ -227,9 +333,13 @@ def chat(acc: Account, model: str, messages: list[dict],
             parts.append(text)
         elif kind == "usage":
             try:
-                usage = json.loads(text)
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    usage = parsed
             except Exception:
-                pass
+                # 审计 A2 P2-9：usage 只是统计信息，解析失败不影响译文，
+                # 但也不能完全无声 —— 留一条 debug 便于排查计费异常。
+                log.debug("[wb] usage 行解析失败（已忽略）：%r", text[:120])
         elif kind == "done":
             saw_done = text == "1"
     out = "".join(parts).strip()
@@ -249,9 +359,30 @@ def chat(acc: Account, model: str, messages: list[dict],
 MODEL_PATHS = ("/v2/enterprises/personal/models", "/v3/config")
 
 
+def _models_from_doc(doc: object) -> list[str]:
+    """从一个目录文档里抽 id；结构不认识就返回空列表。"""
+    if not isinstance(doc, dict):
+        return []
+    models = doc.get("models")
+    if not isinstance(models, list):
+        return []
+    out = []
+    for m in models:
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]:
+            out.append(m["id"])
+    return out
+
+
 def list_models(acc: Account, timeout: int = 30) -> list[str]:
-    """读上游模型目录（和插件同一个来源）。"""
+    """读上游模型目录（和插件同一个来源）。
+
+    审计 A2 P2-4：旧实现 `except Exception: continue` 把所有失败（HTTP 401 /
+    超时 / 结构变化 / 编码错误）压成一句静默 `return []`，`data` 是 list 时
+    还会在 `doc.get` 上抛 AttributeError 一起被吞。调用方（app.py / llm.py）
+    指望它不抛，所以这里仍然返回列表，但每个 path 的失败原因都记一条。
+    """
     seen: list[str] = []
+    fails: list[str] = []
     for path in MODEL_PATHS:
         url = acc.base + path
         try:
@@ -259,16 +390,30 @@ def list_models(acc: Account, timeout: int = 30) -> list[str]:
                 "Authorization": "Bearer " + acc.access_token,
                 "User-Agent": "WorkBuddy/" + CLIENT_VERSION,
                 "Accept": "application/json",
-                "X-Domain": acc.domain,
+                "X-Domain": acc.host,
             })
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            doc = data.get("data") if isinstance(data.get("data"), dict) else data
-            ids = [m.get("id") for m in (doc.get("models") or [])
-                   if isinstance(m, dict) and m.get("id")]
-            for i in ids:
-                if i not in seen:
-                    seen.append(i)
-        except Exception:
+                data = _decode_json(r.read(), f"模型目录 {path}")
+        except urllib.error.HTTPError as e:
+            fails.append(f"{path}: HTTP {e.code}")
             continue
+        except Exception as e:
+            fails.append(f"{path}: {type(e).__name__}: {str(e)[:60]}")
+            continue
+        if not isinstance(data, dict):
+            # `data` 是 list 时旧代码会 `doc.get("models")` → AttributeError，
+            # 然后被外层 except 一起吞掉，看起来像「这个渠道没有模型」。
+            fails.append(f"{path}: 顶层是 {type(data).__name__} 不是对象")
+            continue
+        inner = data.get("data")
+        doc = inner if isinstance(inner, dict) else data
+        ids = _models_from_doc(doc)
+        if not ids:
+            fails.append(f"{path}: 文档里没有 models 列表")
+        for i in ids:
+            if i not in seen:
+                seen.append(i)
+    if fails:
+        log.warning("[wb] 模型目录 %d/%d 条路径失败：%s",
+                    len(fails), len(MODEL_PATHS), "；".join(fails))
     return seen

@@ -149,6 +149,7 @@ class SkinComboBox(QComboBox):
 
 class DropZone(QFrame):
     dropped = Signal(str)
+    clicked = Signal()          # P2-8：控件自己不碰 MainWindow，交给外面连
 
     def __init__(self):
         super().__init__()
@@ -184,9 +185,14 @@ class DropZone(QFrame):
         lay.addWidget(self.hint)
 
     def mousePressEvent(self, e):
-        # 拖放区兼作按钮：不是每个人都会想到往窗口里拖
-        self.window().on_pick_dir()
-        super().mousePressEvent(e)
+        # 拖放区兼作按钮：不是每个人都会想到往窗口里拖。
+        # P2-8：只认左键 —— 以前右键/中键也会弹目录对话框；而且不再假定
+        # 顶层窗口一定是 MainWindow（换容器会 AttributeError），改发信号。
+        if e.button() != Qt.LeftButton:
+            e.ignore()
+            return
+        self.clicked.emit()
+        e.accept()
 
     def dragEnterEvent(self, e: QDragEnterEvent):
         if e.mimeData().hasUrls():
@@ -197,12 +203,25 @@ class DropZone(QFrame):
         self._set_hover(False)
 
     def dropEvent(self, e: QDropEvent):
+        # P2-7：必须 acceptProposedAction，否则部分平台判定拖放失败；
+        # 并且要校验「是 URL + 真实存在的目录」，断链符号链接/普通文件
+        # 直接丢进来会让 detect 拿到半截状态（配合 P1-1 残留）。
         self._set_hover(False)
-        for url in e.mimeData().urls():
-            p = str(url.toLocalFile())
-            if p:
+        md = e.mimeData()
+        if not md.hasUrls():
+            e.ignore()
+            return
+        for url in md.urls():
+            if not url.isLocalFile():
+                continue
+            p = url.toLocalFile()
+            if p and Path(p).is_dir():
+                e.acceptProposedAction()
                 self.dropped.emit(p)
-                break
+                return
+        # 拖了文件 / 断链：不静默吞掉，让外面提示一句
+        e.acceptProposedAction()
+        self.dropped.emit("")
 
     def _set_hover(self, on: bool):
         self.setProperty("hover", on)
@@ -343,6 +362,7 @@ class MainWindow(QMainWindow):
         c1 = Card("游戏目录", "支持 Ren'Py / RPG Maker MV·MZ·VX Ace / Unity")
         self.drop = DropZone()
         self.drop.dropped.connect(self.on_drop)
+        self.drop.clicked.connect(self.on_pick_dir)   # P2-8：控件只发信号
         c1.body.addWidget(self.drop)
 
         pick = QHBoxLayout()
@@ -669,7 +689,21 @@ class MainWindow(QMainWindow):
         lbl.move(self.width() - w - 32, self.height() - h - 132)
         lbl.raise_()
         lbl.show()
-        QTimer.singleShot(ms, lbl.hide)
+        # P2-3：以前每次都追加一个 singleShot(ms, lbl.hide)。连续两条提示时，
+        # 上一条的定时器到期会把**当前**这条 hide 掉，新提示提前消失。
+        # 改成复用一个 QTimer，每次 start() 重启。
+        t = getattr(self, "_toast_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._hide_toast)
+            self._toast_timer = t
+        t.start(max(200, int(ms)))
+
+    def _hide_toast(self):
+        lbl = getattr(self, "_toast_label", None)
+        if lbl is not None:
+            lbl.hide()
 
     # ---------------------------------------------------------- 术语表
     GLOSSARY_PATH = Path(__file__).resolve().parent / "glossary.json"
@@ -952,12 +986,28 @@ class MainWindow(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "选择游戏目录",
                                              getattr(self, "last_dir", str(Path.home())))
         if d:
-            self.last_dir = d
-            self.on_drop(d)
+            self.on_drop(d)      # last_dir 由 _set_target 统一回写（P2-5）
 
-    def on_drop(self, path: str):
+    def _set_target(self, path: str):
+        """P2-5：所有入口（对话框 / 拖放 / 游戏库跳转）统一在这里落 last_dir。
+
+        以前只有 on_pick_dir 更新 self.last_dir，拖放和书库跳转都不回写，
+        _save_settings 存的一直是旧值，下次「选择目录」又从旧目录（首次 $HOME）开始。
+        """
         self.current_target = path
         self.path_edit.setText(path)
+        p = Path(path)
+        # 记父目录而不是游戏目录本身：下次选目录一般是选同级的另一个游戏
+        base = p if p.is_dir() else p.parent
+        if base and base.is_dir():
+            self.last_dir = str(base)
+
+    def on_drop(self, path: str):
+        if not path:
+            # P2-7 的兜底：拖进来的是文件或断链，DropZone 发空串过来
+            self.toast("只能拖游戏目录进来")
+            return
+        self._set_target(path)
         self.log(f"[识别] {path}")
 
         # 拖进来的是自解压安装包（InstallShield / Inno / NSIS）：
@@ -975,8 +1025,7 @@ class MainWindow(QMainWindow):
                     if ok:
                         self.log(f"[解包] {msg}")
                         path = str(out)
-                        self.current_target = path
-                        self.path_edit.setText(path)
+                        self._set_target(path)
                     else:
                         self.log(f"[解包] 失败：{msg}")
         except Exception as e:
@@ -1053,7 +1102,13 @@ class MainWindow(QMainWindow):
         self.glossary = g
         self._save_glossary_file()
         self.glossary_btn.setText(f"编辑术语表 · {len(g)} 条")
-        self.log(f"[术语] {len(g)} 条（已保存到 glossary.json）")
+        # P2-6：后台已经拿了旧术语表的快照，现在改的只对下一轮生效 ——
+        # 不说清楚，用户会觉得「明明加了术语怎么没翻译上」。
+        if self._is_running():
+            self.toast("本次运行仍用旧术语表，下次生效")
+            self.log(f"[术语] {len(g)} 条（已保存；本次运行仍用启动时的旧表，下次生效）")
+        else:
+            self.log(f"[术语] {len(g)} 条（已保存到 glossary.json）")
 
     def on_auto_glossary(self):
         """从当前游戏的台词里自动生成术语表。
@@ -1155,7 +1210,13 @@ class MainWindow(QMainWindow):
         self.glossary.update(picked)
         self._save_glossary_file()
         self.glossary_btn.setText(f"编辑术语表 · {len(self.glossary)} 条")
-        self.log(f"[术语] 新增 {len(picked)} 条，共 {len(self.glossary)} 条（已保存）")
+        if self._is_running():
+            # P2-6：翻译任务跑着时自动生成术语表只影响下一轮
+            self.toast("本次运行仍用旧术语表，下次生效")
+            self.log(f"[术语] 新增 {len(picked)} 条，共 {len(self.glossary)} 条"
+                     "（已保存；本次运行仍用旧表，下次生效）")
+        else:
+            self.log(f"[术语] 新增 {len(picked)} 条，共 {len(self.glossary)} 条（已保存）")
 
     def _on_glossary_failed(self, msg: str):
         """术语生成抛异常（主线程）：兜住异常，别让它穿出槽函数。"""
@@ -1272,7 +1333,10 @@ class MainWindow(QMainWindow):
         opts = PipelineOptions(
             target=self.current_target,
             backend=backend,
-            glossary=self.glossary,
+            # P2-6：传快照而不是引用。跑着的时候 on_glossary 会整体替换
+            # self.glossary、on_auto_glossary 会就地 update()，后台拿到的
+            # 仍是同一个旧对象时，界面显示新表、翻译按旧表走。
+            glossary=dict(self.glossary),
             batch_size=self.batch_spin.value(),
             max_escalate=self.ab_spin.value(),
             concurrency=self.conc_spin.value(),
@@ -1320,6 +1384,10 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self.on_failed)
         self.thread.start()
 
+    def _is_running(self) -> bool:
+        th = getattr(self, "thread", None)
+        return th is not None and th.isRunning()
+
     def on_stop(self):
         if self.worker:
             self.log("[取消] 正在通知流水线停止…（已翻好的会保留在缓存里）")
@@ -1346,13 +1414,34 @@ class MainWindow(QMainWindow):
         "shortcut": "创建快捷方式", "done": "完成",
     }
 
+    # P2-2：全流程只有一个进度源。stage 与 progress 以前各算一套百分比
+    # 往同一批控件上写（stage 用 int(pct*1000) 全量程，progress 用
+    # 1000*0.25 + 600*frac），流水线交替发这两种事件时进度条会明显回跳。
+    # 现在统一成「阶段起点 + 阶段内比例」，两个通道都走 _paint_progress()。
+    STAGE_SPAN = {
+        "detect": (0.00, 0.04), "prepare": (0.04, 0.12),
+        "extract": (0.12, 0.22), "glossary": (0.22, 0.26),
+        "translate": (0.26, 0.86), "apply": (0.86, 0.95),
+        "finalize": (0.95, 0.97), "runtime": (0.97, 0.99),
+        "shortcut": (0.99, 1.00), "done": (1.0, 1.0),
+    }
+
+    def _paint_progress(self, frac: float):
+        """唯一的进度绘制入口。frac 是总进度 0~1。"""
+        frac = max(0.0, min(1.0, frac))
+        self._pct = frac
+        self.bar.setValue(int(frac * 1000))
+        self.ring.set_value(frac, getattr(self, "_stage_name", ""))
+
     def on_stage(self, name: str, pct: float):
-        self.bar.setValue(int(max(0.0, min(1.0, pct)) * 1000))
         label = self.STAGE_LABEL.get(name, name)
         self._stage_name = label
+        self._stage_key = name
         self.setWindowTitle(f"galgame-tl · {label}")
         self.stat_stage.set_value(label)
-        self.ring.set_value(max(0.0, min(1.0, pct)), label)
+        lo, hi = self.STAGE_SPAN.get(name, (0.0, 1.0))
+        # 阶段内的 pct 只在本段内插值，不会把总进度往回拉
+        self._paint_progress(lo + (hi - lo) * max(0.0, min(1.0, pct)))
         # 速度只在翻译阶段有意义：done 计的是「翻了多少句」，
         # 从识别阶段开始计时会把前面解包/提取的几十秒算进去，速度偏低。
         import time
@@ -1368,12 +1457,14 @@ class MainWindow(QMainWindow):
         frac = done / max(1, total)
         if total:
             self.bar_text.setText(f"翻译 {frac*100:.0f}%　·　{done:,} / {total:,} 句")
-        self.bar.setValue(int(1000 * 0.25 + 600 * frac))
+        # 翻译段在总进度里的区间取和 on_stage 同一张表，两路事件不会互相打架
+        lo, hi = self.STAGE_SPAN["translate"]
+        self._stage_name = "翻译"
+        self._paint_progress(lo + (hi - lo) * max(0.0, min(1.0, frac)))
 
         # 运行页统计
         self.stat_done.set_value(f"{done:,}")
         self.stat_remain.set_value(f"{max(0, total - done):,}")
-        self.ring.set_value(0.25 + 0.6 * frac, "翻译中")
         import time
         if self._t0 and done > 0:
             elapsed = max(1e-6, time.monotonic() - self._t0)
@@ -1387,36 +1478,46 @@ class MainWindow(QMainWindow):
             t.deleteLater()
             self._stop_timer = None
 
-    def on_done(self, result):
+    def _reset_running_state(self, ok: bool, label: str):
+        """P2-1：跑完/崩溃/取消共用一套复位。
+
+        以前 on_failed 只重置了环、阶段名和两个按钮，窗口标题、进度条、
+        进度条文字、_stage_name 全留在上一次的「翻译 47% · 1200/2500 句」，
+        和「失败」自相矛盾。
+        """
         self._stop_stop_timer()
         self._cleanup_thread()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.setWindowTitle("galgame-tl · galgame 汉化工具")
-        self.bar.setValue(1000)
-        self.bar_text.setText("完成" if result.ok else "失败")
-        self.ring.set_value(1.0 if result.ok else 0.0,
-                            "完成" if result.ok else "失败")
-        self.stat_stage.set_value("完成" if result.ok else "失败")
+        self._stage_name = label
+        self._stage_key = ""
+        self.bar.setValue(1000 if ok else 0)
+        self.bar_text.setText("完成" if ok else "失败")
+        self.ring.set_value(1.0 if ok else 0.0, label)
+        self.stat_stage.set_value(label)
         self._t0 = 0.0
+
+    def on_done(self, result):
+        ok = bool(getattr(result, "ok", False))
+        self._reset_running_state(ok, "完成" if ok else "失败")
+        summary = result.summary() or ""
         self.log("=" * 50)
-        self.log(result.summary())
+        self.log(summary)
         if result.json_path:
             self.log(f"提取结果: {result.json_path}")
-        if result.ok:
-            self.info.setText(self.info.text() + f"\n\n✅ 完成：{result.summary().splitlines()[0]}")
+        if ok:
+            # P2-4：summary() 返回空串时 splitlines()[0] 会 IndexError，
+            # 异常穿出槽函数直接把主线程带崩。
+            lines = summary.splitlines()
+            first = lines[0] if lines else "完成"
+            self.info.setText(self.info.text() + f"\n\n✅ 完成：{first}")
             self._notify_ok()
         else:
-            self.info.setText(self.info.text() + f"\n\n❌ {result.error}")
+            self.info.setText(self.info.text() + f"\n\n❌ {getattr(result, 'error', '失败')}")
 
     def on_failed(self, msg: str):
-        self._stop_stop_timer()
-        self._cleanup_thread()
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        self.ring.set_value(0.0, "失败")
-        self.stat_stage.set_value("失败")
-        self._t0 = 0.0
+        self._reset_running_state(False, "失败")
         self.log("[崩溃] " + msg)
 
     def _notify_ok(self):
@@ -1463,15 +1564,40 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "galgame-tl", text)
 
 
+def _qt_argv(argv: list[str]) -> list[str]:
+    """P2-13：只把 Qt 认识的那几个开关交给 QApplication。
+
+    QApplication(sys.argv) 遇到不认识的 `--xxx` 会打印 `Unknown option`
+    然后直接退出 —— 桌面文件 / 脚本多带一个参数就静默起不来。
+    """
+    out = [argv[0] if argv else "app.py"]
+    i = 1
+    takes_value = ("-platform", "-platformpluginpath", "-style", "-stylesheet")
+    while i < len(argv):
+        a = argv[i]
+        if a in takes_value and i + 1 < len(argv):
+            out += [a, argv[i + 1]]
+            i += 2
+            continue
+        if a.startswith(("-platform=", "-style=", "-stylesheet=")) or a in (
+                "-reverse", "-widgetcount", "-nograb", "-dograb",
+                "-sync", "-debug"):
+            out.append(a)
+        i += 1
+    return out
+
+
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication(_qt_argv(sys.argv))
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG)
     # Fusion 是唯一在所有平台上都尊重 QSS 的内置样式；
     # 用系统原生样式（Windows / macOS）会让自绘控件半途而废。
     app.setStyle("Fusion")
     _init_palette(app)
-    app.setStyleSheet(ui_theme.QSS)
+    # P2-3：用 get_qss() 而不是模块级 QSS 常量 —— 后者在 import 时就把
+    # 图标绝对路径焊死了，缓存目录被清理后 QSS 会一直指向不存在的文件。
+    app.setStyleSheet(ui_theme.get_qss())
     w = MainWindow()
     w.show()
     sys.exit(app.exec())

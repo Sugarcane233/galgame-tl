@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -28,6 +29,42 @@ from PySide6.QtWidgets import (
 import ui_theme
 from core import library as lib
 from core import shortcut as sc
+
+
+def display_path(raw) -> str:
+    """P2-11（UI 侧）：库里存的是原文路径，删除计划用的是 resolve() 之后
+    的路径。两处显示不一样，用户勾选时看到的和真正被删的不是同一串文字。
+    这里统一走 resolve（不存在的路径退化为原样），保证列表、确认框、
+    执行三处是同一个字符串。
+    """
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, RuntimeError):
+        return str(raw)
+
+
+def open_path(p) -> bool:
+    """P2-7：跨平台打开目录。
+
+    `core.library.open_in_file_manager` 只认 xdg-open，在 Windows/macOS 上
+    恒失败，而且用 Popen 立即 return True —— xdg-open 起不来也报成功，
+    调用方的 toast 永远不出现。这里按平台分派，并用 run(timeout) 拿到
+    真实退出码：只有「命令确实启动成功」才返回 True。
+    """
+    import os
+    import subprocess
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(p))            # type: ignore[attr-defined]
+            return True
+        cmd = ["open", str(p)] if sys.platform == "darwin" else ["xdg-open", str(p)]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=8)
+        if r.returncode != 0:
+            return False
+        return True
+    except Exception:
+        return False
 from ui_widgets import Card, icon
 
 
@@ -60,6 +97,52 @@ class ScanWorker(QThread):
 
 
 # ---------------------------------------------------------------- 单个条目
+
+class BrokenRow(QFrame):
+    """P2-9：probe() 抛异常时的占位行。
+
+    以前探查失败就 `continue`，这一行直接从书库消失（缓存目录权限坏掉、
+    磁盘掉线都会触发）。显示一条带错误原因的占位行，比静默少一个游戏好得多。
+    """
+
+    def __init__(self, entry, err: Exception, page: "LibraryPage"):
+        super().__init__()
+        self.entry = entry
+        self.page = page
+        self.setObjectName("gameRow")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(12)
+
+        box = QVBoxLayout()
+        box.setSpacing(3)
+        title = QLabel(entry.title or entry.root.name or "（未命名）")
+        title.setObjectName("gameTitle")
+        box.addWidget(title)
+
+        msg = QLabel(f"⚠ 状态读取失败：{type(err).__name__}: {err}")
+        msg.setObjectName("gameMeta")
+        msg.setWordWrap(True)
+        box.addWidget(msg)
+
+        path_lbl = QLabel(display_path(entry.root))
+        path_lbl.setObjectName("gamePath")
+        path_lbl.setWordWrap(True)
+        path_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.addWidget(path_lbl)
+        lay.addLayout(box, 1)
+
+        retry = QPushButton("重试")
+        retry.setObjectName("ghost")
+        retry.clicked.connect(page.refresh)
+        lay.addWidget(retry, 0, Qt.AlignTop)
+
+        forget = QPushButton("移除记录")
+        forget.setObjectName("ghost")
+        forget.clicked.connect(lambda: page.forget(entry.path))
+        lay.addWidget(forget, 0, Qt.AlignTop)
+
 
 class GameRow(QFrame):
     """游戏库里的一行：图标 + 标题 + 状态 + 一排操作按钮。"""
@@ -97,7 +180,7 @@ class GameRow(QFrame):
         sub.setWordWrap(True)
         textbox.addWidget(sub)
 
-        path_lbl = QLabel(str(entry.root))
+        path_lbl = QLabel(display_path(entry.root))
         path_lbl.setObjectName("gamePath")
         path_lbl.setWordWrap(True)
         path_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -221,15 +304,20 @@ class GameRow(QFrame):
     # -------------------------------------------------------- 事件
 
     def on_open_dir(self):
-        if not lib.open_in_file_manager(self.entry.root, self.page.log):
-            self.page.toast("打不开目录（xdg-open 不可用）")
+        if not open_path(self.entry.root):
+            self.page.toast("打不开目录（文件管理器不可用）")
 
     def on_open_cache(self):
+        # P2-7：以前不接返回值，文件管理器没起来时点了毫无反馈
+        if not self.status.cache_dir:
+            self.page.toast("这个游戏还没有汉化缓存")
+            return
         p = Path(self.status.cache_dir)
-        if p.is_dir():
-            lib.open_in_file_manager(p, self.page.log)
-        else:
+        if not p.is_dir():
             self.page.toast("缓存目录已经不在了")
+            return
+        if not open_path(p):
+            self.page.toast("打不开缓存目录（文件管理器不可用）")
 
     def on_translate(self):
         self.page.goto_project(self.entry.root)
@@ -333,25 +421,40 @@ class GameRow(QFrame):
         if not any(opts.values()):
             self.page.toast("什么都没选")
             return
-        if opts.get("desktop"):
-            for dp in lib.desktop_copies(self.entry):
+        # P2-12：以前这里重新现场算一遍 desktop_copies()，和对话框里展示的
+        # 清单不是同一份（TOCTOU：用户看到 2 项、实际删了 3 项），而且失败
+        # 只写日志、不计入 errs。现在统一用对话框构造时那份快照。
+        done = 0
+        errs: list[str] = []
+        if opts.get("desktop", False):
+            for dp in dlg.desktop_paths:
                 try:
                     dp.unlink()
+                    done += 1
                     self.page.log(f"[删除] ✓ {dp}")
-                except Exception as e:
+                except FileNotFoundError:
+                    self.page.log(f"[删除] · 已不存在 {dp}")
+                except OSError as e:
+                    errs.append(f"{dp}: {e}")
                     self.page.log(f"[删除] ✗ {dp} —— {e}")
-        done, errs = lib.apply_delete(dlg.plan, game=opts["game"],
-                                      cache=opts["cache"],
-                                      shortcut=opts["shortcut"],
-                                      log=self.page.log)
+        d2, e2 = lib.apply_delete(dlg.plan, game=opts.get("game", False),
+                                  cache=opts.get("cache", False),
+                                  shortcut=opts.get("shortcut", False),
+                                  log=self.page.log)
+        done += d2
+        errs.extend(e2)
         if errs:
             QMessageBox.warning(self.page.win, "删除未完全成功",
                                 "以下项目没删掉：\n\n" + "\n".join(errs[:8]))
-        if opts["game"] or not Path(self.entry.path).is_dir():
+        # P2-11：用 plan.root（已 resolve，就是真正被删的那个路径）判断记录
+        # 是否还有意义，别再拿未规范化的原文路径去 is_dir()。
+        still = Path(dlg.plan.root) if dlg.plan.root else Path(self.entry.path)
+        if opts.get("game", False) or not still.is_dir():
             # 游戏本体没了，记录也没意义了
             self.page.forget(self.entry.path)
         self.page.log(f"[删除] 共处理 {done} 项")
-        self.page.toast(f"已删除 {done} 项")
+        self.page.toast(f"已删除 {done} 项" if not errs
+                        else f"已删除 {done} 项，{len(errs)} 项失败")
         self.page.refresh()
 
 
@@ -399,7 +502,10 @@ class DeleteDialog(QDialog):
         self.chk_cache = self._check(
             lay, "汉化缓存与快照", self.plan.cache_paths, checked=True,
             size=self.plan.cache_bytes)
+        # P2-12：这份清单是「用户看到的」与「真正被删的」唯一来源，
+        # 执行阶段不再重新计算（否则两次独立扫描之间文件一变就对不上）。
         desk = lib.desktop_copies(entry)
+        self.desktop_paths = [Path(p) for p in desk]
         self.chk_short = self._check(
             lay, "应用抽屉里的启动入口与图标", self.plan.shortcut_paths,
             checked=True)
@@ -426,7 +532,8 @@ class DeleteDialog(QDialog):
         self.btn_ok.setObjectName("danger")
         bb.addButton("取消", QDialogButtonBox.RejectRole)
         bb.rejected.connect(self.reject)
-        bb.accepted.connect(self.accept)
+        # P2-14：bb 里没有 AcceptRole 按钮，accepted 永远不会发 —— 这条连接
+        # 是死的，删掉，只保留 btn_ok 自己的 clicked。
         self.btn_ok.clicked.connect(self.accept)
         lay.addWidget(bb)
 
@@ -457,8 +564,11 @@ class DeleteDialog(QDialog):
         return chk
 
     def selection(self) -> dict:
+        # P2-14：两个分支都必须返回完整四键。以前 blocked 分支缺 "desktop"，
+        # 调用方一旦用下标就 KeyError。
         if not self.plan.ok:
-            return {"game": False, "cache": False, "shortcut": False}
+            return {"game": False, "cache": False, "shortcut": False,
+                    "desktop": False}
         return {
             "game": bool(self.chk_game and self.chk_game.isChecked()),
             "cache": bool(self.chk_cache and self.chk_cache.isChecked()),
@@ -574,7 +684,11 @@ class LibraryPage(QWidget):
             try:
                 st = lib.probe(e)
             except Exception as ex:
+                # P2-9：以前直接 continue，整个游戏行从书库里消失，用户只
+                # 看到「游戏少了一个」，日志里那行根本不会去看。
                 self.log(f"[库] 探查 {e.path} 失败: {ex}")
+                self.list_lay.addWidget(BrokenRow(e, ex, self))
+                n += 1
                 continue
             self.list_lay.addWidget(GameRow(e, st, self))
             n += 1

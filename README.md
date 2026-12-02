@@ -658,7 +658,9 @@ len(squeezed) <= 2      → 拟声（Hehe→he / Mmmm→m）
 
 **界面文本框和磁盘文件是两种格式，别混着改。**
 
-界面上点「术语表」，编辑框里是 `k = v` 一行一条（等号两边空格随意）：
+界面上点「术语表」，编辑框里是 `k = v` 一行一条（等号两边空格随意）。
+⚠️ **这只是界面里的编辑格式**，直接往磁盘上的 `glossary.json` 里写 `k = v`
+是不生效的 —— 那个文件必须是 JSON 对象（见下面那段 JSON）。
 
 ```
 ご主人様 = 主人
@@ -1696,31 +1698,31 @@ ad.apply(Path(GAME), app, print)      # ← 必须是 Path 对象，传 str 会�
 galgame-tl/
 ├── galgame-tl.sh          启动界面（venv python 绝对路径 + cd 到仓库根）
 ├── batch_run.sh           批量收尾模板（cron 用，状态写 status.txt）
-├── app.py                 GUI 主窗口（1481 行）
-├── library_page.py        游戏库页面：列表 / 扫描 / 快捷方式 / 删除（626 行）
-├── ui_theme.py            浅色 Fluent 色板与 QSS（716 行）
-├── ui_widgets.py          Card / StatCard / ProgressRing / Sidebar / 图标（355 行）
-├── gtl                    命令行（291 行）
+├── app.py                 GUI 主窗口（1607 行）
+├── library_page.py        游戏库页面：列表 / 扫描 / 快捷方式 / 删除（740 行）
+├── ui_theme.py            浅色 Fluent 色板与 QSS（756 行）
+├── ui_widgets.py          Card / StatCard / ProgressRing / Sidebar / 图标（388 行）
+├── gtl                    命令行（347 行）
 ├── core/
-│   ├── detect.py          引擎识别（455 行）
+│   ├── detect.py          引擎识别（627 行）
 │   ├── engines.py         四个引擎适配器（提取/回填/字体，1911 行）
-│   ├── llm.py             翻译后端 + 防拒绝 + 占位符 + 三道兜底接线（1747 行）
-│   ├── glossary.py        术语表生成 / 加载 / 原子写（523 行）
-│   ├── pipeline.py        串流程，可中断、可分步（762 行）
+│   ├── llm.py             翻译后端 + 防拒绝 + 占位符 + 三道兜底接线（2085 行）
+│   ├── glossary.py        术语表生成 / 加载 / 原子写（651 行）
+│   ├── pipeline.py        串流程，可中断、可分步（860 行）
 │   ├── wbgateway.py       探测 WorkBuddy 本地网关（旧路，需 token，86 行）
 │   ├── wbdirect.py        WorkBuddy 直连上游（免 token，推荐，274 行）
-│   ├── nvfallback.py      NVIDIA Nemotron 兜底（277 行）
-│   ├── gfallback.py       谷歌翻译兜底（187 行）
-│   ├── simplify.py        繁转简清洗（114 行）
-│   ├── shortcut.py        .desktop 启动快捷方式（562 行）
-│   ├── library.py         游戏库：记录 / 探查 / 删除计划（828 行）
-│   ├── unity_mb.py        Unity MonoBehaviour 裸字节扫描与回填（291 行）
+│   ├── nvfallback.py      NVIDIA Nemotron 兜底（320 行）
+│   ├── gfallback.py       谷歌翻译兜底（254 行）
+│   ├── simplify.py        繁转简清洗（141 行）
+│   ├── shortcut.py        .desktop 启动快捷方式（678 行）
+│   ├── library.py         游戏库：记录 / 探查 / 删除计划（882 行）
+│   ├── unity_mb.py        Unity MonoBehaviour 裸字节扫描与回填（298 行）
 │   ├── unity_runtime.py   Unity 运行时汉化（BepInEx + XUnity 词表，715 行）
 │   ├── cachefix.py        历史缓存清洗（占位符 / 说话人 / 控制码，261 行）
 │   ├── renv.py            Ren'Py 运行环境体检（libGLU / X11，187 行）
 │   ├── winport.py         Windows 版 → Linux 引擎移植（旧路线，394 行）
 │   ├── winlaunch.py       兼容层探测与启动脚本生成（Proton / Wine，364 行）
-│   └── vxace.py           VX Ace：RGSSAD 解包/重打包 + rvdata2 + 自解压（587 行）
+│   └── vxace.py           VX Ace：RGSSAD 解包/重打包 + rvdata2 + 自解压（614 行）
 ├── vendor/
 │   ├── unrpyc/            Ren'Py 反编译器
 │   ├── rvdata/            Ruby Marshal 读写（MIT，来自 rpgvxace-mcp）

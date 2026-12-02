@@ -232,9 +232,12 @@ class Pipeline:
         steps = steps or STEPS
         t0 = time.time()
         r = self.result
+        # 审计 P2-12：用「已完成的步骤」而不是「steps 里写了什么」做前置判断。
+        done: set[str] = set()
         try:
             if "detect" in steps:
                 self._step_detect()
+                done.add("detect")
 
             if not self.det or not self.det.ok:
                 r.error = "无法识别游戏引擎"
@@ -257,6 +260,7 @@ class Pipeline:
                 self.stage("prepare", 0.05)
                 self.log(f"[准备] {self.det.summary()} @ {root}")
                 adapter.prepare(root, self.log)
+                done.add("prepare")
                 # Windows 包：生成兼容层启动脚本（Proton / Wine）。
                 # 这一步对所有引擎都成立 —— 不再只对 Ren'Py 换 Linux 引擎。
                 if self.opts.port_to_linux:
@@ -273,7 +277,11 @@ class Pipeline:
                             for line in renv_env.notes:
                                 self.log(f"[运行环境] {line}")
                     except Exception as e:
-                        self.log(f"[运行环境] 检查失败（不影响汉化）: {e}")
+                        # 审计 P2-7：renv 只影响「能不能顺畅启动」，失败不阻断
+                        # 汉化，但要让用户看见 —— 写进 warnings 而不是只打日志。
+                        msg = f"运行环境检查失败（不影响汉化）: {e}"
+                        self.log("[运行环境] " + msg)
+                        r.warnings.append(msg)
 
             if self._halt_if_stopped("提取"):
                 return r
@@ -291,13 +299,23 @@ class Pipeline:
                 r.extracted = len(self.items)
                 r.unique = len({i["src"] for i in self.items})
                 self._dump_json()
+                done.add("extract")
 
             if self._halt_if_stopped("术语表"):
                 return r
             if "glossary" in steps and self.opts.auto_glossary:
-                if self.opts.backend and self.items:
+                # 审计 P2-12：旧实现在 backend 缺失 / items 为空时静默什么都不做，
+                # r.ok 仍然 True，用户看到 glossary_terms=0 以为「没有专有名词」。
+                # 这里把跳过的原因显式说出来。
+                if not self.opts.backend:
+                    self.log("[术语] 跳过：没有配置翻译模型（自动术语表要用模型筛词）")
+                elif not self.items:
+                    self.log("[术语] 跳过：当前步骤集里没有提取到台词"
+                             "（glossary 需要 extract 的产物，请一并跑 extract）")
+                else:
                     self.stage("glossary", 0.2)
                     self._step_glossary()
+                done.add("glossary")
 
             if self._halt_if_stopped("翻译"):
                 return r
@@ -308,6 +326,7 @@ class Pipeline:
                     return r
                 self.stage("translate", 0.25)
                 self._step_translate()
+                done.add("translate")
 
             # 翻译阶段结束时用户可能刚点停止：这时候绝不能 apply ——
             # 半成品写进游戏比不写更糟（原文被覆盖、快照被叠加）。
@@ -325,24 +344,41 @@ class Pipeline:
                     self.log("[回填] 写入游戏…")
                     r.applied = adapter.apply(root, self.items, self.log)
                     self._dump_json()
+                done.add("apply")
 
-            if self.port_result is not None:
-                r.ported = self.port_result.summary()
+            # 审计 P2-11：ported 已在 `_step_compat` 里按 launcher.exists()
+            # 设好（这样提前 return 的路径也不会丢）。这里只做一次兜底同步。
+            if self.port_result is not None and not r.ported:
+                lp = getattr(self.port_result, "launcher", None)
+                if lp is not None and Path(lp).is_file():
+                    r.ported = self.port_result.summary()
 
             if self._halt_if_stopped("收尾"):
                 return r
             if "finalize" in steps:
                 self.stage("finalize", 0.97)
                 adapter.finalize(root, self.log)
+                done.add("finalize")
 
+            # 审计 P2-12：运行时词表的前置条件是「已经有译文」，不是
+            # 「steps 里有 finalize」。旧条件在 `steps=["extract","translate"]`
+            # 这种调试用法下会跳过运行时安装，而资源回填又已被 unity_runtime
+            # 开关关掉 —— 游戏一个字节没改却报成功。
+            _have_dst = any((it.get("dst") or "").strip() for it in self.items)
             if (self.opts.unity_runtime and self.det.engine == "unity"
-                    and "finalize" in steps and not self.opts.dry_run):
+                    and ("translate" in done or _have_dst)
+                    and not self.opts.dry_run):
                 self.stage("runtime", 0.98)
                 self._step_unity_runtime()
+                done.add("runtime")
 
-            if "finalize" in steps and self.opts.make_shortcut and not self.opts.dry_run:
+            # 快捷方式的前置是「游戏文件已就位」（apply 或 finalize 跑过），
+            # 而不是字面上的 "finalize" in steps。
+            if ({"apply", "finalize"} & done) and self.opts.make_shortcut \
+                    and not self.opts.dry_run:
                 self.stage("shortcut", 0.99)
                 self._step_shortcut()
+                done.add("shortcut")
 
             # 最后再查一次：走到这里才算真的完整跑完。
             if self.stopped():
@@ -369,9 +405,12 @@ class Pipeline:
                     r.error = (f"超过一半句子没能翻译（{self.result.refused}/{n_items}），"
                                f"这些位置会显示原文")
         except Exception as e:
+            # 审计 P2-7：保留异常类型 + 完整栈（旧实现 limit=3 会把真正的
+            # 调用点截掉），并且把栈同时塞进 log 供 GUI 展开。
             r.error = f"{type(e).__name__}: {e}"
+            r.warnings.append(f"{type(e).__name__}: {e}")
             self.log("[错误] " + r.error)
-            self.log(traceback.format_exc(limit=3))
+            self.log(traceback.format_exc())
         finally:
             r.elapsed = time.time() - t0
             self.stage("done", 1.0)
@@ -426,7 +465,11 @@ class Pipeline:
                 gl.save(self.opts.auto_glossary_save, merged)
                 self.log(f"[术语] 已写入 {self.opts.auto_glossary_save}")
             except Exception as e:
-                self.log(f"[术语] 写文件失败: {e}")
+                # 审计 P2-7：写失败必须让用户知道「没落盘」，不能只在日志里
+                # 留一行看着像成功。加进 warnings，summary 之后能带出来。
+                msg = f"术语表未落盘（{self.opts.auto_glossary_save}）: {e}"
+                self.log("[术语] " + msg)
+                self.result.warnings.append(msg)
         elif added:
             self.log("[术语] 只在本次生效，没落盘（可在界面上点「保存术语表」）")
 
@@ -454,10 +497,18 @@ class Pipeline:
         旧实现只处理了第一种，Ren'Py / Unity 直接 `return det.root`，
         于是「拖外层 vs 拖内层」照样漂移 —— 而这两种引擎恰恰是最容易
         套外层目录的（解压出来的发行包常是 `<游戏名>/<游戏名>/`）。
+
+        审计 P2-14：探测阶段已经把这三种情况都算进了 `det.engine_root`，
+        这里直接取，不再用 `data_dir.parent` 反推（反推对 MV 的
+        `www/data` 会得到 `www`，层级与 MZ 的 `data` 不一致 —— P2-13）。
         """
         d = self.det
         if d is None:
             return Path(self.opts.target)
+        er = getattr(d, "engine_root", None)
+        if er:
+            return Path(er)
+        # 兼容旧调用（手动构造的 Detection）：退回原逻辑
         dd = getattr(d, "data_dir", None)
         if dd:
             return Path(dd).parent
@@ -487,6 +538,20 @@ class Pipeline:
                 return c
         return base
 
+    def _cache_stem(self) -> str:
+        """缓存 / text.json 的文件名主干。
+
+        审计 P2-13 残留：直接用 `engine_root().name` 时，MV 游戏会得到
+        通用名 `www`（MZ 得到游戏名），两个从同一父目录解包出来的 MV
+        游戏就共用 `www.cache.json` —— 译文串味。凡是引擎根名属于
+        「结构层名」的，补上父目录名。
+        """
+        er = self.engine_root()
+        generic = {"www", "game", "data", "lib", "tl"}
+        if er.name.lower() in generic and er.parent.name:
+            return f"{er.parent.name}__{er.name}"
+        return er.name
+
     def _out_dir(self) -> Path:
         """输出目录。显式指定优先，否则用游戏目录旁边的 _galgame_tl/。
 
@@ -506,7 +571,7 @@ class Pipeline:
         out_dir = self._out_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         # 缓存名也用引擎根：拖外层 / 拖内层必须落到同一个文件
-        self.cache_path = str(out_dir / f"{self.engine_root().name}.cache.json")
+        self.cache_path = str(out_dir / f"{self._cache_stem()}.cache.json")
 
         tr = Translator(
             backend=self.opts.backend,
@@ -533,10 +598,18 @@ class Pipeline:
         if tr.cache:
             from . import cachefix
             cleaned, cstats = cachefix.clean(tr.cache, self.opts.glossary)
-            n_bad = len(tr.cache) - len(cleaned)
-            if n_bad:
+            # 审计 P2-10：`repaired` 与「表长差」是两个口径（修复的条目可能
+            # 仍保留在表里），直接相减会出负数。优先用 clean 自己返回的
+            # removed / needs_retry；没有就钳到 0。
+            removed = cstats.get("removed")
+            if removed is None:
+                removed = max(0, len(tr.cache) - len(cleaned))
+            needs_retry = cstats.get("needs_retry")
+            if needs_retry is None:
+                needs_retry = max(0, removed - int(cstats.get("repaired", 0)))
+            if removed or cstats.get("repaired"):
                 self.log(f"[缓存] 清洗出 {cstats.get('repaired', 0)} 条可修复、"
-                         f"{n_bad - cstats.get('repaired', 0)} 条需重翻，已更新缓存")
+                         f"{max(0, int(needs_retry))} 条需重翻，已更新缓存")
                 tr.cache = cleaned
                 tr._save_cache()
         self.log(f"[翻译] 模型 {self.opts.backend.model} @ {self.opts.backend.base_url}"
@@ -610,11 +683,32 @@ class Pipeline:
                 return
             sh = winlaunch.write_launcher(root, exe, compat,
                                           log=self.log)
-            self.port_result = winlaunch.CompatResult(
-                ok=True, root=root, exe=exe, compat=compat, launcher=sh)
-            self.log(f"[兼容层] 启动脚本 {sh.name} → {exe.name}（{compat.summary()}）")
+            # 审计 P2-11：写完立刻确认文件真的在，并把结果写进 PipelineResult。
+            # 放在这里而不是 run() 末尾 —— extract 空返回时 run() 会提前 return，
+            # 旧代码于是在「脚本已落盘」的情况下报 ported=""。
+            if sh is not None and Path(sh).is_file() and Path(sh).stat().st_size > 0:
+                self.port_result = winlaunch.CompatResult(
+                    ok=True, root=root, exe=exe, compat=compat, launcher=sh)
+                self.result.ported = self.port_result.summary()
+                self.log(f"[兼容层] 启动脚本 {sh.name} → {exe.name}（{compat.summary()}）")
+            else:
+                self.log("[兼容层] 启动脚本没有落盘，忽略这次结果")
         except Exception as e:
+            # 审计 P2-7：write_launcher 可能已经写出了半截脚本（写完 chmod 前
+            # 抛错、磁盘满）。把握手失败当「无产物」处理 —— 半截脚本的路径
+            # 拿不到，这里只清掉本次可能留下的同名候选，避免下次被当成有效
+            # 启动器。
+            self.port_result = None
             self.log(f"[兼容层] 生成启动脚本失败（不影响汉化）: {e}")
+            try:
+                # write_launcher 的文件名固定是 run-with-<kind>.sh；写一半
+                # （磁盘满/中断）会留下 0 字节文件，删掉它免得下次被当成有效启动器。
+                for leftover in Path(root).glob("run-with-*.sh"):
+                    if leftover.stat().st_size == 0:
+                        leftover.unlink(missing_ok=True)
+                        self.log(f"[兼容层] 已清掉半成品 {leftover.name}")
+            except Exception as e2:
+                self.log(f"[兼容层] 清理半成品也失败（可手动删）: {e2}")
 
     def _step_shortcut(self):
         """收尾时给游戏建启动快捷方式。
@@ -632,6 +726,7 @@ class Pipeline:
             try:
                 sc.remove_desktop_copies(root, self.opts.shortcut_title, self.log)
             except Exception as e:
+                # 审计 P2-7：残留在桌面的旧副本不影响本次结果，吞掉但留痕。
                 self.log(f"[快捷方式] 清理桌面副本失败（忽略）: {e}")
 
         try:
@@ -644,7 +739,10 @@ class Pipeline:
                 log=self.log,
             )
         except Exception as e:
-            self.log(f"[快捷方式] 生成失败（不影响汉化）: {e}")
+            # 审计 P2-7：快捷方式不是汉化产物本体，失败只告警。
+            msg = f"快捷方式生成失败（不影响汉化）: {e}"
+            self.log("[快捷方式] " + msg)
+            self.result.warnings.append(msg)
             return
         if not res.ok:
             self.log(f"[快捷方式] {res.error}")
@@ -675,13 +773,24 @@ class Pipeline:
         cache: dict[str, str] = {}
         if self.cache_path and Path(self.cache_path).is_file():
             try:
-                cache = json.loads(Path(self.cache_path).read_text(encoding="utf-8"))
+                raw = json.loads(Path(self.cache_path).read_text(encoding="utf-8"))
+                # 顶层必须是 dict（审计 A0-19）。旧实现直接当 dict 用，
+                # 缓存被写坏成 `[]` 时 `cache.items()` 抛 AttributeError，
+                # 整个 runtime 阶段炸掉、游戏装不上 BepInEx。
+                if isinstance(raw, dict):
+                    cache = {k: v for k, v in raw.items()
+                             if isinstance(k, str) and isinstance(v, str) and v.strip()}
+                else:
+                    self.log(f"[运行时] 缓存顶层不是对象（{type(raw).__name__}），"
+                             f"改用 items 里的译文")
             except Exception as e:
-                self.log(f"[运行时] 读缓存失败: {e}")
+                # 缓存坏了还有 items 兜底（下面就是），说明「退回了哪条路」。
+                self.log(f"[运行时] 读缓存失败，改用 items 里的译文: {e}")
         if not cache:
             # 缓存读不到就退回用 items 的 dst（同样的内容，只是没去重）
-            cache = {it["src"]: it["dst"] for it in self.items
-                     if it.get("dst") and it["dst"].strip()}
+            # 键值都取 str —— 与缓存分支保持一致的类型口径（审计 A0-19）
+            cache = {str(it["src"]): str(it["dst"]) for it in self.items
+                     if it.get("src") and it.get("dst") and str(it["dst"]).strip()}
         if not cache:
             self.log("[运行时] 没有译文可写，跳过")
             return
@@ -720,7 +829,7 @@ class Pipeline:
         out_dir = self._out_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         # 名字也用引擎根，和缓存保持一致
-        p = out_dir / f"{self.engine_root().name}.text.json"
+        p = out_dir / f"{self._cache_stem()}.text.json"
         payload = {
             "meta": {
                 "root": str(self.det.root),

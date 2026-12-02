@@ -98,11 +98,15 @@ def _opener(proxy: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(handler)
 
 
-def _parse(raw: str, n: int) -> list[str]:
+def _parse(raw: str, n: int, log=None) -> list[str]:
     """把谷歌五花八门的返回摊平成 n 条译文。"""
     try:
         d = json.loads(raw)
-    except Exception:
+    except Exception as e:
+        # 审计 A2 P2-9：这里原来完全静默，谷歌返回验证码页 / 空体时，
+        # 上层只看到「没拿到译文」，分不清是限流还是格式变化。
+        if log:
+            log(f"  [谷歌] 响应不是 JSON（{type(e).__name__}），前 120 字：{raw[:120]!r}")
         return []
 
     # clients5 / dict-chrome-ex: ["译1", "译2", ...]
@@ -185,19 +189,35 @@ def translate(lines: list[str], src_lang: str = "en", dst_lang: str = "zh-CN",
                 })
                 try:
                     with opener.open(req, timeout=timeout) as r:
-                        raw = r.read().decode("utf-8", "replace")
-                    got = _parse(raw, len(seg))
+                        blob = r.read()
+                    # 编码口径（审计 A2 P2-10）：上游响应先严格 utf-8，
+                    # 失败才降级 replace 并留一条告警 —— 直接 replace 会把
+                    # 坏字节变成 U+FFFD 静默写进译文，玩家看到「�」。
+                    try:
+                        raw = blob.decode("utf-8")
+                    except UnicodeDecodeError:
+                        if log:
+                            log(f"  [谷歌] 响应不是合法 UTF-8（{len(blob)} 字节），按 replace 解码")
+                        raw = blob.decode("utf-8", "replace")
+                    got = _parse(raw, len(seg), log)
                     if got:
                         break
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
+                        # 审计 A2 P2-9：旧实现连限流都不留痕，最后只看到
+                        # 「没拿到译文」。每次尝试都记一行，能一眼看出是哪
+                        # 个端点在哪一轮被限流。
+                        if log:
+                            log(f"  [谷歌] {client} HTTP 429（第 {attempt+1}/{retries} 轮），换端点")
                         continue          # 这个端点限流，换下一个
-                    if log and attempt == retries - 1:
-                        log(f"  [谷歌] HTTP {e.code}")
+                    if log:
+                        log(f"  [谷歌] {client} HTTP {e.code}"
+                            f"（第 {attempt+1}/{retries} 轮）")
                     continue
                 except Exception as e:
-                    if log and attempt == retries - 1:
-                        log(f"  [谷歌] {type(e).__name__}: {str(e)[:80]}")
+                    if log:
+                        log(f"  [谷歌] {client} {type(e).__name__}: {str(e)[:80]}"
+                            f"（第 {attempt+1}/{retries} 轮）")
                     continue
             if got:
                 break

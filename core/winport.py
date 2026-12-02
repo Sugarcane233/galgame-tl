@@ -103,27 +103,35 @@ def read_version(root: Path) -> str:
     # 2) 再试 vc_version.py 里的 `version = '...'`（8.x SDK 有）
     p = root / "renpy" / "vc_version.py"
     try:
-        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if line.startswith("version") and "=" in line:
-                # version = '8.5.2.26010301'
-                val = line.split("=", 1)[1].strip().strip("'\"")
-                if val:
-                    return val
-    except OSError:
-        pass
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+    except (OSError, UnicodeDecodeError):
+        txt = ""
+    # 审计 A7 C9：原来是 `line.startswith("version")` + `split("=",1)[1]`。
+    # ① `version_name = ...` 排在前面时会被当版本号返回；
+    # ② 单独一行 `version`（没等号）时 `[1]` 抛 IndexError，而外层只捕
+    #    OSError，port() 直接崩。改成精确正则。
+    m = re.search(r"^\s*version\s*=\s*(['\"])(.*?)\1", txt, re.M)
+    if m and m.group(2).strip():
+        return m.group(2).strip()
     return ""
 
 
-def _ver_key(v: str) -> tuple[int, ...]:
-    """'8.5.2.26010301' → (8, 5, 2)。用于比兼容性。"""
+def _ver_key(v: str) -> tuple[int, ...] | None:
+    """'8.5.2.26010301' → (8, 5, 2)。读不到版本返回 None（审计 A7 C10）。
+
+    原来空串返回 `(0,)`，两边都读不到时 `k[0] == gk[0]` 成立（0==0），
+    于是「版本未知」被当成「同大版本」，劣质候选拿满分排到最前。
+    """
+    v = (v or "").strip()
+    if not v:
+        return None
     out = []
     for part in v.split("."):
         try:
             out.append(int(part))
         except ValueError:
             break
-    return tuple(out) or (0,)
+    return tuple(out) or None
 
 
 def _engine_ok(cand: Path) -> bool:
@@ -191,17 +199,26 @@ def find_linux_engine(root: Path, extra: list[Path] | None = None) -> tuple[Path
             continue
         ver = read_version(cand_root)
         k = _ver_key(ver)
-        same_major = 1 if (k and gk and k[0] == gk[0]) else 0
-        # 同 major 优先，其次版本号越接近越好（用负距离当排序键的倒数项）
-        dist = abs((k[1] if len(k) > 1 else 0) - (gk[1] if len(gk) > 1 else 0))
+        # 版本未知不能算「同大版本」（审计 A7 C10）：只在两边都读得到时比，
+        # 同时把「未知」压到最低优先级（-1 < 0）。
+        if k is None or gk is None:
+            same_major = -1
+            dist = 0
+        else:
+            same_major = 1 if k[0] == gk[0] else 0
+            dist = abs((k[1] if len(k) > 1 else 0) - (gk[1] if len(gk) > 1 else 0))
         scored.append(((same_major, -dist), eng, f"{cand_root.name}（Ren'Py {ver or '?'}）"))
     if scored:
         scored.sort(key=lambda x: x[0], reverse=True)
         best = scored[0]
-        if best[0][0] == 0 and game_ver:
+        why = best[2]
+        if best[0][0] < 0:
+            # 挑中的引擎或游戏版本读不到 —— 兼容性无从判断，让调用方知道
+            why += "，版本未知（读不到游戏或引擎版本，无法判断兼容性）"
+        elif best[0][0] == 0:
             # 没有同 major 的，仍然可以用，但提醒
-            return best[1], best[2] + "，版本不同"
-        return best[1], best[2]
+            why += "，版本不同"
+        return best[1], why
 
     # 2) 系统装的 renpy
     for s in _STD_SOURCES:
@@ -301,12 +318,18 @@ def port(root: Path, engine_src: Path | None = None,
             break
     res.version_engine = src_ver or "?"
 
-    if res.version_game and src_ver:
-        g, e = _ver_key(res.version_game), _ver_key(src_ver)
-        if g[0] != e[0]:
-            res.notes.append(
-                f"⚠ 引擎是 Ren'Py {src_ver}，游戏是 {res.version_game}，"
-                "大版本不同可能跑不起来（先备份）")
+    g, e = _ver_key(res.version_game), _ver_key(src_ver)
+    if g is None or e is None:
+        # 读不到版本 ≠ 兼容（审计 A7 C10）：以前 `if res.version_game and src_ver`
+        # 直接跳过检查，版本未知的引擎静默 ok=True，引擎标识写着 `Ren'Py ?`。
+        res.notes.append(
+            "读不到游戏或引擎的 Ren'Py 版本，无法判断兼容性"
+            f"（游戏 {res.version_game or '未知'} / 引擎 {src_ver or '未知'}）；"
+            "跑不起来就换一个同版本的 Linux 版 Ren'Py 再移植")
+    elif g[0] != e[0]:
+        res.notes.append(
+            f"⚠ 引擎是 Ren'Py {src_ver}，游戏是 {res.version_game}，"
+            "大版本不同可能跑不起来（先备份）")
 
     dst = root / "lib" / linux_lib_name()
     if dry_run:
@@ -314,31 +337,82 @@ def port(root: Path, engine_src: Path | None = None,
         res.notes.append(f"要复制 {src} → {dst}")
         return res
 
+    # 审计 A7 C11：原来 dst 存在就无条件 rmtree —— 用户手工放进去的引擎
+    # 文件直接没了，没有任何备份或记录。现在先改名备份，失败可回滚。
+    backup: Path | None = None
+    if dst.exists():
+        backup = dst.with_name(dst.name + ".bak-galgame-tl")
+        n = 1
+        while backup.exists():
+            backup = dst.with_name(f"{dst.name}.bak-galgame-tl{n}")
+            n += 1
+        try:
+            dst.rename(backup)
+            res.notes.append(f"已有 {dst.name} 已备份为 {backup.name}")
+        except OSError as ex:
+            res.notes.append(f"备份已有引擎失败（{ex}），已中止，未做任何改动")
+            return res
+
+    changed: list[str] = []
     try:
-        if dst.exists():
-            shutil.rmtree(dst)
         shutil.copytree(src, dst, symlinks=True)
-        for f in dst.iterdir():
-            if f.is_file():
-                f.chmod(f.stat().st_mode | 0o111)
-    except OSError as e:
-        res.notes.append(f"复制引擎失败: {e}")
+        changed.append(str(dst))
+        # 递归加执行位，并跳过符号链接（symlinks=True 下 chmod 会改到源文件）
+        for f in dst.rglob("*"):
+            try:
+                if f.is_file() and not f.is_symlink():
+                    mode = f.stat().st_mode
+                    if not mode & 0o111:
+                        f.chmod(mode | 0o111)
+            except OSError:
+                continue
+    except OSError as ex:
+        res.notes.append(f"复制引擎失败: {ex}")
+        # 失败路径回滚：删掉半成品，把备份换回去
+        try:
+            if dst.exists():
+                shutil.rmtree(dst, ignore_errors=True)
+        except OSError:
+            pass
+        if backup is not None and backup.exists():
+            try:
+                backup.rename(dst)
+                res.notes.append("已回滚：备份引擎已还原")
+            except OSError:
+                res.notes.append(f"回滚失败，备份仍在 {backup}")
         return res
 
     # 启动器：文件名跟 .exe 同名，方便用户认
     exe = next(iter(sorted(root.glob("*.exe"))), None)
     base = exe.stem if exe else root.name
     res.launcher = _write_launcher(root, base)
+    changed.append(str(res.launcher))
 
     # .py 入口（Ren'Py 的 bootstrap，纯 Python，跨平台）
     py = root / f"{base}.py"
     if not py.exists():
-        donor_py = next((p for p in (src.parent.parent).glob("*.py")
-                         if p.stem.lower() in ("renpy", base.lower())), None)
-        if donor_py:
-            shutil.copyfile(donor_py, py)
+        # 审计 A7 C11：donor 原来用**目标 exe 的 base** 去**源**游戏根找同名
+        # .py —— 两个游戏名字不同就永远找不到，只能落到 _MIN_PY，而
+        # _MIN_PY 的 path_to_saves / renpy.__main__ 签名是旧版，新版
+        # bootstrap 可能不认。这里按「源自己的入口名」依次找。
+        donor = None
+        src_root = src.parent.parent
+        for nm in (base, src_root.name, "renpy"):
+            donor = next((p for p in src_root.glob("*.py")
+                          if p.stem.lower() == nm.lower()), None)
+            if donor:
+                break
+        if donor is None:
+            donor = next((p for p in root.glob("*.py") if p.stem.lower() == "renpy"), None)
+        if donor:
+            shutil.copyfile(donor, py)
+            changed.append(str(py))
         else:
             py.write_text(_MIN_PY, encoding="utf-8")
+            changed.append(str(py))
+            res.notes.append(
+                "找不到源游戏的 .py 入口，用的是兜底 _MIN_PY（旧版签名，"
+                "新版引擎可能不认）；跑不起来就把源游戏的 renpy.py 复制过来")
 
     res.ok = True
     return res

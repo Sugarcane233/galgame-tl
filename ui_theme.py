@@ -18,6 +18,8 @@ Qt 的 QSS 不是 CSS，这些用不了：box-shadow / CSS 变量 / ::before。
 from __future__ import annotations
 
 import os
+import tempfile
+import warnings
 
 # ---- 色板（改这里就能整体换色） ----------------------------------------
 BG = "#f5f6f8"          # 窗口底（极浅冷灰）
@@ -62,8 +64,15 @@ def _icon_dir() -> str:
 def _write_icons() -> dict[str, str]:
     """把 QSS 用的小图标写到缓存目录，返回 {名字: 绝对路径}。
 
-    失败（只读文件系统 / 权限）时返回空 dict，QSS 里对应 image 退化成 none，
-    控件只是「没图标」，不会启动失败。
+    失败（只读文件系统 / 权限 / 磁盘满）时返回空 dict，QSS 里对应 image
+    退化成 none，控件只是「没图标」，不会启动失败 —— 但必须留下痕迹，
+    否则用户只看到下拉框没箭头、复选框没对勾，完全不知道为什么。
+
+    P2-3：① 以前模块 import 时一次性写盘，之后缓存被 tmpfiles 清掉就永久
+    指向不存在的路径直到重启；改成 get_qss() 每次取样式时重新写一遍。
+    ② 以前直接 open(path,"w")，多实例/半截写会让 QPixmap 读到坏 SVG；
+    改成临时文件 + os.replace 原子落盘。③ 路径一律用正斜杠（Windows 盘符
+    在 Qt 里也能认），并在 url() 里加引号 —— 路径含空格时裸 url 解析失败。
     """
     specs = {
         "down": _svg_markup("M2.5 4.5 L6 8 L9.5 4.5", TEXT_MUTE),
@@ -76,11 +85,21 @@ def _write_icons() -> dict[str, str]:
         os.makedirs(base, exist_ok=True)
         for name, svg in specs.items():
             path = os.path.join(base, name + ".svg")
-            # 每次启动重写：色板改了旧图标会跟界面打架
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(svg)
+            fd, tmp = tempfile.mkstemp(dir=base, suffix=".svg.tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(svg)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             out[name] = path.replace(os.sep, "/")
-    except Exception:
+    except Exception as e:
+        warnings.warn(f"galgame-tl: QSS 图标无法写入缓存目录（{e}）——"
+                      "下拉箭头与复选框对勾会缺失", RuntimeWarning, stacklevel=2)
         return {}
     return out
 
@@ -88,14 +107,20 @@ def _write_icons() -> dict[str, str]:
 _ICONS = _write_icons()
 
 
-def _icon_url(name: str) -> str:
-    p = _ICONS.get(name)
-    return f"url({p})" if p else "none"
+def _icon_url(name: str, icons: dict[str, str] | None = None) -> str:
+    p = (icons if icons is not None else _ICONS).get(name)
+    # P2-3：必须加引号，否则路径含空格/中文时 QSS 解析失败
+    return f'url("{p}")' if p else "none"
 
 
-DOWN_ICON = _icon_url("down")
-UP_ICON = _icon_url("up")
-CHECK_ICON = _icon_url("check")
+def _url(name: str) -> str:
+    """在 QSS 模板里留的占位符，get_qss() 时替换成真实 url。"""
+    return "__ICON_" + name.upper() + "__"
+
+
+DOWN_ICON = _url("down")
+UP_ICON = _url("up")
+CHECK_ICON = _url("check")
 
 
 QSS = f"""
@@ -714,3 +739,18 @@ QFrame#card QLabel, QFrame#statCard QLabel {{
     background: transparent;
 }}
 """
+
+
+def get_qss() -> str:
+    """取当前 QSS。每次调用都校验/重建图标文件。
+
+    P2-3：模块级 QSS 常量在 import 时就把图标绝对路径焊死了，缓存目录被
+    tmpfiles/systemd 清掉或 XDG_CACHE_HOME 变了之后，QSS 会一直指向不存在的
+    文件直到重启。这里每次取样式前重写一遍图标（几十字节，代价可忽略），
+    再把路径替换进模板。
+    """
+    icons = _write_icons()
+    q = QSS
+    for name in ("down", "up", "check"):
+        q = q.replace(_url(name), _icon_url(name, icons))
+    return q

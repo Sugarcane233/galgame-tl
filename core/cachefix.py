@@ -59,6 +59,11 @@ def _ctrl_counts(s: str) -> tuple[dict[str, int], dict[str, int]]:
     return color, rhythm
 
 
+def _ctrl_seq(s: str) -> list[str]:
+    """按出现顺序取颜色/变量类控制码的归一化键（`\\c[21]` → `\\c[]`）。"""
+    return [re.sub(r"\[[^\]]*\]", "[]", m) for m in _COLOR_RX.findall(s)]
+
+
 def _restore_speakers(src: str, dst: str) -> str | None:
     """把译文里被翻掉/丢掉的说话人前缀按原文补回来。
 
@@ -111,14 +116,18 @@ _ALL_ANY_PREFIX_RX = re.compile(
     r"(?:^|\n\n)([A-Za-z][A-Za-z0-9_ ]{0,14}|[\u4e00-\u9fff]{1,4})\s*[:：](?=\S)")
 
 
-def repair_one(src: str, dst: str, glossary: dict[str, str]
-               ) -> tuple[str | None, str]:
+def repair_one(src: str, dst: str, glossary: dict[str, str],
+               glossary_known: bool = True) -> tuple[str | None, str]:
     """尝试修复一条缓存。
 
     返回 `(新译文, 原因)`：
       - 新译文非 None → 修好了，写回
       - 新译文 None   → 修不好，删掉让它重翻
       - 新译文 == dst → 本来就干净，原因 "clean"
+
+    :param glossary_known: 术语表是否**确定**可用（A1 P2-8）。CLI 找不到
+        glossary.json 时它是 False —— 这时 `⟨Gn⟩` 残留无从判定，宁可原样
+        保留（原因 "no_glossary"），也不能当幽灵占位符删掉好译文。
     """
     if not isinstance(dst, str) or not dst.strip():
         return None, "empty"
@@ -129,6 +138,17 @@ def repair_one(src: str, dst: str, glossary: dict[str, str]
 
     fixed = unmask_glossary(restore(dst, st), gt)
 
+    # 编号语义校验（A1 P2-10）。`⟦n⟧` 的编号由 PROTECT_RULES 的顺序决定：
+    # 规则增删/调序后，历史缓存里的 `⟦0⟧` 已经不代表当年那个控制码了。
+    # `restore()` 按当前编号展开，会把 ⟦0⟧ 还原成**原文里根本不存在的**
+    # 控制码，而下面的 _ctrl_counts 只要总数恰好对上就判 repaired ——
+    # 静默改错控制码比不改更糟。所以凡还原出来的片段在 src 里找不到，
+    # 一律判 ctrl_lost 删掉重翻。
+    for _m in _PH_RX.finditer(dst):
+        _val = st.get(f"⟦{_m.group(1)}⟧")
+        if _val and _val not in src:
+            return None, "ctrl_lost"
+
     # 序号协议上线后，历史缓存里理论上不会带 ⟦S n⟧（那是发送时的运输前缀），
     # 但模型偶尔会惯性把 ⟦S0⟧ 一起吐进译文，落进缓存后应剥掉，别写进游戏。
     if _SEQ_RX.search(fixed):
@@ -137,8 +157,13 @@ def repair_one(src: str, dst: str, glossary: dict[str, str]
             return None, "phantom"
 
     # 修完还残留占位符 → 看是原文本来就没有（幽灵），还是编号越界
-    residual = _PH_RX.findall(fixed) + _GL_RX.findall(fixed)
-    if residual:
+    residual_ph = _PH_RX.findall(fixed)
+    residual_gl = _GL_RX.findall(fixed)
+    if residual_ph or residual_gl:
+        if residual_gl and not residual_ph and not glossary_known:
+            # 没有术语表，判不了 ⟨Gn⟩ 是真残留还是合法术语占位符。
+            # 原样保留，留给下次带 --glossary 再洗（A1 P2-8）。
+            return dst, "no_glossary"
         if n_slots == 0:
             return None, "phantom"        # 原文无占位符，模型自己吐的
         return None, "residual"           # 有占位符但对不上，不敢猜
@@ -149,6 +174,12 @@ def repair_one(src: str, dst: str, glossary: dict[str, str]
     ca, _ra = _ctrl_counts(src)
     cb, _rb = _ctrl_counts(fixed)
     if ca != cb:
+        return None, "ctrl_lost"
+    # 计数一样也可能是"换错了"（A1 P2-10）：`\\c[21]…\\V[3]` 两条控制码
+    # 在译文里被对调，计数恰好相同，而游戏里颜色和变量位置全错了。
+    # 控制码必须保持原文的**相对顺序**（模型不会交换它们，交换一定是
+    # 编号语义漂移导致的错还原）。
+    if _ctrl_seq(src) != _ctrl_seq(fixed):
         return None, "ctrl_lost"
 
     # 说话人前缀必须原样保留。历史缓存里有一批把它翻掉了的
@@ -167,13 +198,14 @@ def repair_one(src: str, dst: str, glossary: dict[str, str]
     return fixed, "repaired"
 
 
-def diagnose(cache: dict, glossary: dict[str, str] | None = None) -> dict:
+def diagnose(cache: dict, glossary: dict[str, str] | None = None,
+             glossary_known: bool = True) -> dict:
     """只统计，不改 cache。返回 {原因: 条数} 和样本。"""
     glossary = glossary or {}
     stats: dict[str, int] = {}
     samples: dict[str, list] = {}
     for src, dst in cache.items():
-        _, reason = repair_one(src, dst, glossary)
+        _, reason = repair_one(src, dst, glossary, glossary_known)
         stats[reason] = stats.get(reason, 0) + 1
         if reason not in ("clean",) and len(samples.setdefault(reason, [])) < 5:
             samples[reason].append((src, dst))
@@ -182,19 +214,20 @@ def diagnose(cache: dict, glossary: dict[str, str] | None = None) -> dict:
 
 
 def clean(cache: dict, glossary: dict[str, str] | None = None,
-          log=None) -> tuple[dict, dict]:
+          log=None, glossary_known: bool = True) -> tuple[dict, dict]:
     """返回 (修好的 cache, 统计)。不改入参。"""
     glossary = glossary or {}
     out: dict[str, str] = {}
     stats: dict[str, int] = {}
     for src, dst in cache.items():
-        new, reason = repair_one(src, dst, glossary)
+        new, reason = repair_one(src, dst, glossary, glossary_known)
         stats[reason] = stats.get(reason, 0) + 1
         if new is not None:
             out[src] = new
         # new 为 None 的条目不写回 → 下一轮会当未翻译重翻
     if log:
-        for k in ("repaired", "phantom", "residual", "ctrl_lost", "empty"):
+        for k in ("repaired", "phantom", "residual", "ctrl_lost", "empty",
+                  "no_glossary"):
             if stats.get(k):
                 log(f"  {k}: {stats[k]}")
         log(f"  保留 {len(out)}/{len(cache)} 条，待重翻 {len(cache) - len(out)} 条")
@@ -214,6 +247,10 @@ def _save(cache: dict, path: str) -> None:
         raise
 
 
+_USAGE = ("用法: python -m core.cachefix CACHE.json [--apply] "
+          "[--glossary GLOSSARY.json]")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help"):
@@ -222,27 +259,68 @@ def main(argv: list[str] | None = None) -> int:
     path = argv[0]
     do_apply = "--apply" in argv
     gloss_path = ""
+    glossary_given = False
     if "--glossary" in argv:
         i = argv.index("--glossary")
-        if i + 1 < len(argv):
-            gloss_path = argv[i + 1]
+        # 缺参数必须报错退出（A1 P2-8）。旧实现静默用空表：历史缓存里
+        # 合法的 ⟨G0⟩ 会被判 residual 删掉，--apply 直接落盘，好译文
+        # 被误删重翻。
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+            print("--glossary 需要跟一个术语表路径", file=sys.stderr)
+            print(_USAGE, file=sys.stderr)
+            return 2
+        gloss_path = argv[i + 1]
+        glossary_given = True
     elif os.path.exists("glossary.json"):
         gloss_path = "glossary.json"
+        glossary_given = True
 
     if not os.path.exists(path):
         print(f"找不到缓存文件: {path}")
         return 2
-    cache = json.load(open(path, encoding="utf-8"))
-    glossary = {}
-    if gloss_path and os.path.exists(gloss_path):
+    # 读文件一律 with + 异常保护（A1 P2-9）：旧实现 `json.load(open(...))`
+    # 遇到损坏 JSON 直接 traceback，句柄还靠 GC 关。
+    try:
+        with open(path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"缓存读不了: {path}（{type(e).__name__}: {e}）", file=sys.stderr)
+        return 2
+    if not isinstance(cache, dict):
+        print(f"缓存顶层不是对象（是 {type(cache).__name__}），拒绝处理: {path}",
+              file=sys.stderr)
+        return 2
+
+    glossary: dict[str, str] = {}
+    glossary_known = True
+    if gloss_path:
+        if not os.path.exists(gloss_path):
+            print(f"找不到术语表: {gloss_path}", file=sys.stderr)
+            print(_USAGE, file=sys.stderr)
+            return 2
         try:
-            glossary = json.load(open(gloss_path, encoding="utf-8"))
-        except Exception as e:
-            print(f"术语表读不了（{e}），按空表继续")
+            with open(gloss_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"术语表读不了（{type(e).__name__}: {e}），拒绝按空表继续",
+                  file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            print(f"术语表顶层不是对象（是 {type(loaded).__name__}）",
+                  file=sys.stderr)
+            return 2
+        glossary = {k: v for k, v in loaded.items() if isinstance(v, str)}
+        if not glossary:
+            print("术语表是空的，⟨Gn⟩ 残留一律原样保留（判不了）")
+            glossary_known = False
+    else:
+        # 没有术语表时不能把 ⟨Gn⟩ 当幽灵删掉，见 repair_one 的说明
+        print("没有提供术语表，⟨Gn⟩ 残留一律原样保留（用 --glossary 指定后重跑）")
+        glossary_known = False
 
     print(f"缓存 {len(cache)} 条，术语表 {len(glossary)} 条")
     if not do_apply:
-        d = diagnose(cache, glossary)
+        d = diagnose(cache, glossary, glossary_known)
         print("\n=== 诊断 ===")
         for k, v in sorted(d["stats"].items(), key=lambda x: -x[1]):
             print(f"  {k:10s} {v:7d}")
@@ -256,7 +334,8 @@ def main(argv: list[str] | None = None) -> int:
         print("\n加 --apply 就地修复")
         return 0
 
-    cleaned, stats = clean(cache, glossary, log=print)
+    cleaned, stats = clean(cache, glossary, log=print,
+                           glossary_known=glossary_known)
     if stats.get("clean") == len(cache):
         print("缓存是干净的，没有改动")
         return 0
