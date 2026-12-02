@@ -83,9 +83,12 @@ class PipelineOptions:
     auto_glossary_save: str = ""
     # 自动生成的候选门槛：出现几次才算候选
     glossary_min_freq: int = 3
-    # Windows 版 Ren'Py：换成 Linux 引擎，让它在本机原生跑（不需要 Wine）
+    # Windows 版游戏：让它在 Linux 上能跑。
+    # 走兼容层（Proton 优先，其次 Wine）——Uniess 原来那条「换 Ren'Py Linux
+    # 引擎」只对 Ren'Py 有效，而且要求本机正好有可借的 py3-linux-*，实测
+    # 多数机器没有；RPG Maker（nw.js）和 Unity 更是完全没有这条路。
     port_to_linux: bool = False
-    # 指定从哪儿借 Linux 引擎（留空 = 自动找）
+    # 显式指定兼容层："proton" / "wine" / 某个可执行文件路径（留空 = 自动挑）
     engine_src: str = ""
     # 主模型翻不出来的句子交给 NVIDIA Nemotron 兜底。
     # DeepSeek 那边对露骨性描写是内容过滤直拒 + 流中途掐断，实测 3% 过不去；
@@ -262,24 +265,16 @@ class Pipeline:
                 self.stage("prepare", 0.05)
                 self.log(f"[准备] {self.det.summary()} @ {root}")
                 adapter.prepare(root, self.log)
+                # Windows 包：生成兼容层启动脚本（Proton / Wine）。
+                # 这一步对所有引擎都成立 —— 不再只对 Ren'Py 换 Linux 引擎。
+                if self.opts.port_to_linux:
+                    self._step_compat()
                 # Ren'Py 特有的"能开但卡"问题：补 libGLU、选 X11。
                 # 这里做一次顺手修，用户点开游戏就不用自己折腾。
                 if self.det.engine == "renpy":
                     try:
                         from . import renv
-                        if renv.is_windows_build(root):
-                            self.log("[运行环境] Windows 版：翻译不依赖本机能跑它。")
-                            if self.opts.port_to_linux:
-                                from . import winport
-                                pr = winport.port(root, engine_src=self.opts.engine_src)
-                                self.log(f"[移植] {pr.summary()}")
-                                for n in pr.notes:
-                                    self.log(f"[移植] {n}")
-                                self.port_result = pr
-                            else:
-                                self.log("[移植] 未开启。加 --port-to-linux 可换成 Linux 引擎"
-                                         "原生运行（不需要 Wine）")
-                        else:
+                        if not renv.is_windows_build(root):
                             for line in renv.diagnose(root):
                                 self.log(f"[运行环境] {line}")
                             renv_env = renv.prepare(root)
@@ -500,6 +495,42 @@ class Pipeline:
             self.log(f"[翻译] {len(res['failed'])} 条未成功（保留原文）: {preview}…")
             self._emit("deferred", res["failed"])
 
+    def _step_compat(self):
+        """生成走兼容层（Proton / Wine）的启动脚本。
+
+        为什么不再「换 Linux 引擎」
+        --------------------------
+        原来那条路（core/winport.py）只对 Ren'Py 有意义，而且要求本机正好
+        有可借的 `lib/py3-linux-*`。实测：Ren'Py 7.x 的目录叫 `lib/linux-x86_64/`
+        （名字都对不上），发行包里也常常只带 Windows 引擎；RPG Maker MV/MZ 是
+        nw.js，Unity 是 UnityPlayer.dll —— 这两个引擎根本没有「换个引擎目录
+        就能跑」这回事。结果就是用户勾了开关，快捷方式指向一个跑不起来的
+        东西。
+
+        兼容层没有这些问题：Proton / Wine 直接跑 .exe，本机任何 Windows 包
+        都成立。代价是多一层转译（帧率略低于原生），但至少能跑。
+        """
+        try:
+            from . import winlaunch
+            root = Path(self.det.root) if self.det else Path(self.opts.target)
+            self.log("[兼容层] " + "；".join(winlaunch.describe()))
+            exe = winlaunch.pick_exe(root, self.det)
+            if exe is None:
+                self.log("[兼容层] 没找到游戏本体的 .exe，跳过")
+                return
+            compat = winlaunch.find_compat(self.opts.engine_src)
+            if compat is None:
+                self.log("[兼容层] 本机没有 Proton / Wine，跳过。"
+                         "装一个：sudo apt install wine")
+                return
+            sh = winlaunch.write_launcher(root, exe, compat,
+                                          log=self.log)
+            self.port_result = winlaunch.CompatResult(
+                ok=True, root=root, exe=exe, compat=compat, launcher=sh)
+            self.log(f"[兼容层] 启动脚本 {sh.name} → {exe.name}（{compat.summary()}）")
+        except Exception as e:
+            self.log(f"[兼容层] 生成启动脚本失败（不影响汉化）: {e}")
+
     def _step_shortcut(self):
         """收尾时给游戏建启动快捷方式。
 
@@ -524,6 +555,7 @@ class Pipeline:
                 det=self.det,
                 title=self.opts.shortcut_title,
                 also_desktop=self.opts.shortcut_on_desktop,
+                prefer_compat=self.opts.port_to_linux,
                 log=self.log,
             )
         except Exception as e:

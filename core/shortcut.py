@@ -140,12 +140,26 @@ def _launch_candidates(root: Path, det) -> list[Path]:
     return out
 
 
-def _pick_launch(root: Path, det) -> Optional[Path]:
+def _pick_launch(root: Path, det, prefer_compat: bool = False) -> Optional[Path]:
     """挑一个真正能跑的启动器。
 
     优先级：detect 的结论 > 根目录可执行的 *.x86_64 / *.AppImage > *.sh > Game
     排除明显不是游戏本体的（uninstall、crash handler、dotnet 之类）。
+
+    prefer_compat=True（用户勾了「Windows 转 Linux」）时改走兼容层：
+    生成/复用一个 `run-with-<proton|wine>.sh`，直接返回它。这是唯一对
+    **所有** Windows 包都成立的启动方式 —— 原来的「换 Ren'Py Linux 引擎」
+    只对 Ren'Py 有效，而且需要本机正好有可借的 py3-linux-*（实测多数机器
+    没有，RPG Maker / Unity 更是完全没有这条路）。
     """
+    if prefer_compat:
+        from . import winlaunch
+        exe = winlaunch.pick_exe(root, det)
+        if exe is not None:
+            compat = winlaunch.find_compat()
+            if compat is not None:
+                return winlaunch.write_launcher(root, exe, compat)
+
     bad = re.compile(
         r"(unins|uninst|crash|handler|UnityCrashHandler|dotnet|mono|"
         r"steam_api|linuxdeploy|\.so$)", re.I)
@@ -405,6 +419,7 @@ def _desktop_dirs() -> list[Path]:
 
 def create(root: Path, det=None, title: str = "",
            also_desktop: bool = False,
+           prefer_compat: bool = False,
            log: Optional[Callable[[str], None]] = None) -> ShortcutResult:
     """给游戏建启动快捷方式。
 
@@ -415,6 +430,9 @@ def create(root: Path, det=None, title: str = "",
           是否同时往桌面目录放一份。**默认关** —— 用户要的是应用抽屉里的
           图标，桌面上再铺一个只会多一份要清理的东西（而且两处副本不会
           联动，删了一个另一个还留着）。真要桌面图标自己从应用抽屉拖。
+    prefer_compat
+          勾了「Windows 转 Linux」时传 True：不折腾引擎，直接用 Proton/Wine
+          跑 .exe。对本机任何 Windows 包都成立。
     """
     log = log or (lambda *a: None)
     res = ShortcutResult()
@@ -424,21 +442,35 @@ def create(root: Path, det=None, title: str = "",
         return res
 
     engine = getattr(det, "engine", "") if det is not None else ""
-    title = (title or "").strip() or _game_title(root)
-    log(f"[快捷方式] 目标 {title}")
 
-    launch = _pick_launch(root, det)
+    launch = _pick_launch(root, det, prefer_compat)
     if launch is None:
         res.error = "没找到可执行的启动器"
         return res
+
+    # 标题也从游戏根取（package.json 的 window.title 通常比目录名干净：
+    # 「Nano-control Plus v23 hotfixes」→「Nano-control」）
+    game_root = launch.parent if launch.parent.is_dir() else root
+    title = (title or "").strip() or _game_title(game_root)
+    if game_root != root and title == _game_title(root) == root.name:
+        title = _game_title(game_root)
+    log(f"[快捷方式] 目标 {title}")
     log(f"  启动器 {launch.name}")
     _ensure_exec(launch, log)
     res.launch = str(launch)
 
+    # 图标去「游戏根」找 —— 发行包常常多套一层
+    # （Nano-control Plus v23 hotfixes/Nano-control Plus v23/icon/icon.png），
+    # 在外层找只会退化成字母图标。
     slug = _slug(title, str(root))
     app_dir = _applications_dir()
     icon_dir = app_dir / "galgame-tl-icons" / slug
-    icon_path, icon_src = prepare_icon(root, engine, title, icon_dir, log)
+    icon_path, icon_src = prepare_icon(game_root, engine, title, icon_dir, log)
+    if icon_src != "original" and game_root != root:
+        # 外层再试一次（有些包把 icon 放在最外面）
+        icon_path2, icon_src2 = prepare_icon(root, engine, title, icon_dir, log)
+        if icon_src2 == "original":
+            icon_path, icon_src = icon_path2, icon_src2
     res.icon_source = icon_src
     if icon_path:
         res.desktop_icon_path = str(icon_path)

@@ -103,32 +103,55 @@ def cmd_apply(a):
 
 
 def cmd_windows(a):
-    """把 Windows 版 Ren'Py 改成 Linux 原生可跑。"""
-    from core import winport
+    """让 Windows 版游戏能在 Linux 上跑。
+
+    默认走兼容层（Proton 优先，其次 Wine）——对任何引擎都成立。
+    加 --native 才回到原来那条「换 Ren'Py Linux 引擎」的路（只对 Ren'Py 有效，
+    而且要求本机正好有可借的 py3-linux-*，多数机器没有）。
+    """
     root = normalize_input(a.target) if a.target else None
     if root is None:
         return 2
     det = detect(a.target)
-    if det.engine != "renpy":
-        print(f"识别为 {det.engine or '未知'}，不是 Ren'Py。")
-        tips = []
-        if det.engine == "rpgmaker":
-            tips = winport.rpgmaker_advice(root)
-        elif det.engine == "unity":
-            tips = winport.unity_advice(root)
-        else:
-            print("Windows 版怎么跑，见 README「Windows 游戏」一节。")
-        for t in tips:
-            print(t)
-        return 0 if tips else 1
-    src = Path(a.engine_src).expanduser() if a.engine_src else None
-    res = winport.port(root, engine_src=src, dry_run=a.dry_run)
-    print(res.summary())
-    for n in res.notes:
-        print("  · " + n)
-    if res.ok and res.launcher:
-        print(f"\n启动方式:  {res.launcher}")
-    return 0 if res.ok else 1
+    # 引擎真正所在那一层（外层包目录里没有 .exe，内层才有）
+    if getattr(det, "root", None):
+        root = Path(det.root)
+
+    if getattr(a, "native", False):
+        from core import winport
+        if det.engine != "renpy":
+            print(f"识别为 {det.engine or '未知'}，不是 Ren'Py，换引擎这条路不适用。")
+            return 1
+        src = Path(a.engine_src).expanduser() if a.engine_src else None
+        res = winport.port(root, engine_src=src, dry_run=a.dry_run)
+        print(res.summary())
+        for n in res.notes:
+            print("  · " + n)
+        if res.ok and res.launcher:
+            print(f"\n启动方式:  {res.launcher}")
+        return 0 if res.ok else 1
+
+    from core import winlaunch
+    print(f"识别为 {det.engine or '未知'} @ {root}")
+    for line in winlaunch.describe():
+        print("  " + line)
+    exe = winlaunch.pick_exe(root, det)
+    if exe is None:
+        print("没找到游戏本体的 .exe")
+        return 1
+    compat = winlaunch.find_compat(a.engine_src)
+    if compat is None:
+        print("本机没有 Proton / Wine。装一个：sudo apt install wine")
+        return 1
+    if a.dry_run:
+        print(f"要生成：{Path(exe).parent}/run-with-{compat.kind}.sh "
+              f"→ {exe.name}（{compat.summary()}）")
+        return 0
+    sh = winlaunch.write_launcher(root, exe, compat, log=lambda m: print(m))
+    print(f"\n启动方式:  {sh}")
+    print(f"  兼容层:  {compat.summary()}")
+    print(f"  游戏本体: {exe.name}")
+    return 0
 
 
 def cmd_run(a):
@@ -220,9 +243,9 @@ def main():
     p.add_argument("--out-dir", default="")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--port-to-linux", action="store_true",
-                   help="Windows 版 Ren'Py：换成 Linux 引擎，本机原生跑（不需要 Wine）")
+                   help="Windows 版：快捷方式走兼容层（Proton/Wine）启动 .exe")
     p.add_argument("--engine-src", default="",
-                   help="从哪个目录借 Linux 引擎（默认自动找本机其它 Ren'Py 游戏）")
+                   help="指定兼容层：proton / wine / 可执行文件路径（默认自动挑）")
     p.add_argument("--no-nv-fallback", action="store_true",
                    help="关掉 NVIDIA 兜底（默认开：主模型翻不了的露骨内容交给 Nemotron）")
     p.add_argument("--nv-model", default="",
@@ -248,9 +271,12 @@ def main():
                    help="装完启动游戏一次自检（约 45 秒）")
     p.set_defaults(fn=cmd_run)
 
-    p = sub.add_parser("windows", help="Windows 版 Ren'Py 改造成 Linux 原生可跑")
+    p = sub.add_parser("windows", help="让 Windows 版游戏在 Linux 上跑起来")
     p.add_argument("target")
-    p.add_argument("--engine-src", default="", help="指定引擎来源目录")
+    p.add_argument("--engine-src", default="",
+                   help="指定兼容层：proton / wine / 可执行文件路径")
+    p.add_argument("--native", action="store_true",
+                   help="改用「换 Ren'Py Linux 引擎」的旧路线（只对 Ren'Py 有效）")
     p.add_argument("--dry-run", action="store_true", help="只看会做什么，不落盘")
     p.set_defaults(fn=cmd_windows)
 

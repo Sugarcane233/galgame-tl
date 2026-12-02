@@ -476,12 +476,14 @@ class MainWindow(QMainWindow):
             "需要 zhconv 库。")
         oc.addWidget(self.simp_check, 1, 1)
 
-        self.port_check = QCheckBox("Windows 版改造成 Linux 原生跑")
+        self.port_check = QCheckBox("Windows 版通过兼容层运行")
         self.port_check.setToolTip(
-            "Ren'Py 的 renpy/ 和 game/ 完全跨平台，只有 lib/py3-windows-* 是平台二进制。\n"
-            "勾上就从本机其它 Ren'Py 游戏借一份 lib/py3-linux-*，直接原生运行——"
-            "不是 Wine 转译，帧率和原生版一样。\n"
-            "只在识别到 Windows 版 Ren'Py 时生效。")
+            "勾上之后，汉化完成时生成的快捷方式会用 Proton（优先）或 Wine 启动\n"
+            "游戏本体的 .exe，Windows 包在任何引擎上都能跑起来。\n\n"
+            "优先用 Steam 里装的 Proton（兼容性最好，自带 DXVK）；没有就退回系统\n"
+            "的 wine（sudo apt install wine）。想指定某个兼容层，设环境变量\n"
+            "GALGAME_TL_COMPAT=proton 或 wine 后重跑。\n\n"
+            "注意：这是转译层，帧率略低于原生，但不需要额外找引擎。")
         oc.addWidget(self.port_check, 2, 0, 1, 2)
 
         self.shortcut_check = QCheckBox("完成后创建启动快捷方式")
@@ -916,19 +918,21 @@ class MainWindow(QMainWindow):
             for w in d.warnings:
                 self.log(f"    ! {w}")
 
-            # Windows 版 Ren'Py：提醒并自动勾上移植
-            if d.engine == "renpy":
-                try:
-                    from core import winport
-                    if winport.is_windows_build(d.root):
-                        self.port_check.setChecked(True)
-                        self.log("[识别] Windows 版 Ren'Py → 已勾选「改造成 Linux 原生跑」")
-                        self.info.setText(
-                            self.info.text()
-                            + "\n\n🐧 Windows 版：已勾上移植，会换成 Linux 引擎"
-                            "原生运行（不需要 Wine）")
-                except Exception as e:
-                    self.log(f"[识别] 移植检查失败: {e}")
+            # Windows 包（任意引擎）：自动勾上兼容层启动
+            try:
+                from core import winlaunch
+                exe = winlaunch.pick_exe(d.root, d)
+                if exe is not None:
+                    self.port_check.setChecked(True)
+                    compat = winlaunch.find_compat()
+                    how = compat.summary() if compat else "本机还没有 Proton/Wine"
+                    self.log(f"[识别] Windows 包（{exe.name}）→ 已勾选兼容层启动（{how}）")
+                    extra = ("\n\n🐧 Windows 包：已勾上兼容层启动，"
+                             f"快捷方式会用 {compat.summary() if compat else '兼容层'}"
+                             " 运行 " + exe.name)
+                    self.info.setText(self.info.text() + extra)
+            except Exception as e:
+                self.log(f"[识别] Windows 包检查失败: {e}")
         else:
             self.info.setText("⚠ 没识别出引擎。已知线索：\n"
                               + "\n".join(f"· {e}" for e in d.evidence[:6]))
