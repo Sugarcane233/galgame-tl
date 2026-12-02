@@ -147,6 +147,8 @@ class PipelineResult:
     refused: int = 0
     elapsed: float = 0.0
     error: str = ""
+    # 用户主动中止（区别于异常失败）：界面据此显示「已停止」而不是「出错」
+    stopped: bool = False
     warnings: list[str] = field(default_factory=list)
     json_path: str = ""
     # NVIDIA 兜底接手的句子数（主模型翻不了的那些）
@@ -237,6 +239,29 @@ class Pipeline:
     def stopped(self) -> bool:
         return self._should_stop()
 
+    def _halt_if_stopped(self, where: str) -> bool:
+        """在每个阶段边界检查一次「用户点了停止」。
+
+        为什么必须在边界查（审计 P0-02）
+        ------------------------------
+        旧代码只在 `_step_translate` 内部把 `should_stop` 传下去，
+        `Pipeline.run()` 自己完全不看这个标记。后果：用户点停止 →
+        翻译阶段提前返回（留下大量没有 `dst` 的条目）→ **`apply` 和
+        `finalize` 照常执行** → 半成品译文写进游戏、快捷方式照建，
+        最后 `r.ok = True`，界面上显示「完成」。用户以为跑完了，
+        实际游戏里一半是中文一半是原文，而且 `_bak_data` 已经被这份
+        半成品覆盖过一轮。
+
+        所以每跨一个阶段都问一次：停了就记 `error` 并中止，
+        `r.ok` 保持 False（下面 `run()` 只有在完整走完才置 True）。
+        """
+        if not self.stopped():
+            return False
+        self.result.error = f"用户中止（停在 {where} 之前），未回填"
+        self.result.stopped = True
+        self.log(f"[中止] 已停止，跳过 {where} 及其后的步骤（不会写回游戏）")
+        return True
+
     # ------------------------------------------------------------ 主流程
     def run(self, steps: Optional[list[str]] = None) -> PipelineResult:
         steps = steps or STEPS
@@ -261,6 +286,8 @@ class Pipeline:
                 r.elapsed = time.time() - t0
                 return r
 
+            if self._halt_if_stopped("准备"):
+                return r
             if "prepare" in steps:
                 self.stage("prepare", 0.05)
                 self.log(f"[准备] {self.det.summary()} @ {root}")
@@ -283,6 +310,8 @@ class Pipeline:
                     except Exception as e:
                         self.log(f"[运行环境] 检查失败（不影响汉化）: {e}")
 
+            if self._halt_if_stopped("提取"):
+                return r
             if "extract" in steps:
                 self.stage("extract", 0.15)
                 self.log("[提取] 扫描文本…")
@@ -298,11 +327,15 @@ class Pipeline:
                 r.unique = len({i["src"] for i in self.items})
                 self._dump_json()
 
+            if self._halt_if_stopped("术语表"):
+                return r
             if "glossary" in steps and self.opts.auto_glossary:
                 if self.opts.backend and self.items:
                     self.stage("glossary", 0.2)
                     self._step_glossary()
 
+            if self._halt_if_stopped("翻译"):
+                return r
             if "translate" in steps:
                 if not self.opts.backend:
                     r.error = "没有配置翻译模型"
@@ -311,6 +344,10 @@ class Pipeline:
                 self.stage("translate", 0.25)
                 self._step_translate()
 
+            # 翻译阶段结束时用户可能刚点停止：这时候绝不能 apply ——
+            # 半成品写进游戏比不写更糟（原文被覆盖、快照被叠加）。
+            if self._halt_if_stopped("回填"):
+                return r
             if "apply" in steps:
                 self.stage("apply", 0.9)
                 if self.opts.dry_run:
@@ -327,6 +364,8 @@ class Pipeline:
             if self.port_result is not None:
                 r.ported = self.port_result.summary()
 
+            if self._halt_if_stopped("收尾"):
+                return r
             if "finalize" in steps:
                 self.stage("finalize", 0.97)
                 adapter.finalize(root, self.log)
@@ -340,7 +379,12 @@ class Pipeline:
                 self.stage("shortcut", 0.99)
                 self._step_shortcut()
 
-            r.ok = True
+            # 最后再查一次：走到这里才算真的完整跑完。
+            if self.stopped():
+                r.error = "用户中止（收尾阶段），结果可能不完整"
+                r.stopped = True
+            else:
+                r.ok = True
         except Exception as e:
             r.error = f"{type(e).__name__}: {e}"
             self.log("[错误] " + r.error)
@@ -419,7 +463,14 @@ class Pipeline:
         都跟着变，于是同一份游戏在主人眼里「又从 0 条开始翻了」，
         白烧几万条的额度（实测 43537 条重跑）。
 
-        引擎根是确定的：data 目录的上一级。拿不到才退回 det.root。
+        引擎根是确定的，按引擎类型有各自唯一的锚点（审计 P0-13）：
+          - RPG Maker: `data/`（或 `www/data/`）的上一级 —— `det.data_dir`；
+          - Ren'Py:    `game/` 的上一级；
+          - Unity:     `*_Data/` 的上一级。
+
+        旧实现只处理了第一种，Ren'Py / Unity 直接 `return det.root`，
+        于是「拖外层 vs 拖内层」照样漂移 —— 而这两种引擎恰恰是最容易
+        套外层目录的（解压出来的发行包常是 `<游戏名>/<游戏名>/`）。
         """
         d = self.det
         if d is None:
@@ -427,7 +478,31 @@ class Pipeline:
         dd = getattr(d, "data_dir", None)
         if dd:
             return Path(dd).parent
-        return Path(d.root)
+
+        base = Path(d.root)
+        engine = (d.engine or "").lower()
+        # 只往下看一层：发行包最多多套一层，看得太深会误把资源子目录
+        # （比如 Ren'Py 的 game/gui/、Unity 的 StreamingAssets/）当成根。
+        candidates = [base] + [c for c in base.iterdir() if c.is_dir()] if base.is_dir() else [base]
+
+        def _has_marker(c: Path) -> bool:
+            try:
+                if engine == "renpy":
+                    return (c / "game").is_dir() and (
+                        (c / "game" / "script.rpy").exists()
+                        or (c / "game" / "tl").is_dir()
+                        or (c / "renpy").is_dir()
+                        or any((c / "game").glob("*.rpy")))
+                if engine == "unity":
+                    return any(p.is_dir() and p.name.endswith("_Data") for p in c.iterdir())
+            except OSError:
+                return False
+            return False
+
+        for c in candidates:
+            if _has_marker(c):
+                return c
+        return base
 
     def _out_dir(self) -> Path:
         """输出目录。显式指定优先，否则用游戏目录旁边的 _galgame_tl/。

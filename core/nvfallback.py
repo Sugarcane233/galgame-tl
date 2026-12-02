@@ -170,29 +170,47 @@ def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
         "Content-Type": "application/json",
         "Accept": "application/json",
     })
-    # 串行 + 节流：免费额度并发一高就 429，退避重试比并发更快。
-    with _NV_GATE:
-        with _NV_GATE_LOCK:
-            wait = _NV_MIN_GAP - (time.time() - _NV_LAST[0])
-        if wait > 0:
-            time.sleep(wait)
-        raw, err = None, ""
-        for attempt in range(4):
-            try:
-                raw = urllib.request.urlopen(req, timeout=timeout).read()
-                err = ""
+    # 节流 + 重试。
+    #
+    # 这里踩过两个坑（审计 P0-12）：
+    #
+    # ① **sleep 必须在信号量外面**。旧代码把「算间隔 → sleep → 请求 → 重试
+    #    退避」全包在 `with _NV_GATE:` 里，3 个并发线程只有一个在发请求，
+    #    另外两个持着信号量睡满 12 秒（4 次指数退避）—— 吞吐直接掉到 1/3。
+    #
+    # ② **间隔的 check-then-act 必须原子**。旧代码「锁内算 wait、锁外 sleep」，
+    #    两个线程同时算出 0.4s 后各自睡 0.4s 再同时发请求，节流形同虚设
+    #    （实际间隔 0，照样 429）。现在「等到什么时候」和「登记下一次最早
+    #    时间」在同一把锁里一次算完：谁先抢到谁把 `_NV_LAST` 往后推，后来
+    #    的人拿到的 wait 自然更远，排队是真正的排队。
+    delay = 0.0
+    with _NV_GATE_LOCK:
+        now = time.time()
+        at = max(now, _NV_LAST[0] + _NV_MIN_GAP)
+        _NV_LAST[0] = at
+        delay = at - now
+    if delay > 0:
+        time.sleep(delay)
+
+    raw, err = None, ""
+    for attempt in range(4):
+        try:
+            raw = urllib.request.urlopen(req, timeout=timeout).read()
+            err = ""
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:300].decode("utf-8", "replace")
+            err = f"HTTP {e.code}: {detail}"
+            # 4xx（除 429）是请求本身有问题，重试没意义。
+            if e.code != 429 and e.code < 500:
                 break
-            except urllib.error.HTTPError as e:
-                detail = e.read()[:300].decode("utf-8", "replace")
-                err = f"HTTP {e.code}: {detail}"
-                if e.code != 429 and e.code < 500:
-                    break
+            # 退避期间让出并发额度（不再占着信号量）
+            if attempt < 3:
                 time.sleep(2.0 * (attempt + 1))
-            except Exception as e:
-                err = str(e)[:200]
+        except Exception as e:
+            err = str(e)[:200]
+            if attempt < 3:
                 time.sleep(1.5 * (attempt + 1))
-        with _NV_GATE_LOCK:
-            _NV_LAST[0] = time.time()
     if raw is None:
         return NVResult(False, [], err)
     try:

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Callable, Optional
@@ -442,22 +443,75 @@ def _build_user_prompt(cands: list[str], samples: list[str]) -> str:
 
 # ---------------------------------------------------------------- 存取
 
-def load(path: str | Path) -> dict[str, str]:
+def load(path: str | Path, log=None) -> dict[str, str]:
+    """读术语表。**绝不静默吞掉损坏**（审计 P0-10）。
+
+    旧实现 `except Exception: return {}` 很危险：文件一旦损坏（手改留下
+    尾逗号、磁盘写一半、编码不对），下面这句 `return {}` 就返回空表；
+    接着 `pipeline._step_glossary()` 拿这份空表去 merge 新候选，再
+    `glossary.save()` 覆盖写回 —— 用户手工维护的几十条术语**不可逆丢失**，
+    而且全程没有任何提示。
+
+    现在：坏文件先改名成 `.broken`（保留证据），再返回空表并让调用方
+    通过 log 看到这件事。调用方看到 `log` 就该提示用户去抢救。
+    """
     p = Path(path)
     if not p.exists():
         return {}
     try:
-        obj = json.loads(p.read_text(encoding="utf-8"))
-        return {str(k): str(v) for k, v in obj.items() if k and v}
-    except Exception:
+        txt = p.read_text(encoding="utf-8")
+        obj = json.loads(txt)
+    except Exception as e:
+        bak = p.with_suffix(p.suffix + ".broken")
+        try:
+            p.rename(bak)
+            where = f"，原文件已改名 {bak.name}"
+        except Exception:
+            where = "，改名备份失败"
+        if log:
+            log(f"[术语] 读取失败（{type(e).__name__}: {str(e)[:80]}）{where}；"
+                f"本次按空表处理，新生成的术语会写到一个新文件里")
         return {}
+
+    if not isinstance(obj, dict):
+        bak = p.with_suffix(p.suffix + ".broken")
+        try:
+            p.rename(bak)
+            where = f"，原文件已改名 {bak.name}"
+        except Exception:
+            where = "，改名备份失败"
+        if log:
+            log(f"[术语] 顶层不是对象（是 {type(obj).__name__}）{where}")
+        return {}
+
+    out: dict[str, str] = {}
+    bad = 0
+    for k, v in obj.items():
+        if not k or not v:
+            continue
+        if not isinstance(k, str) or not isinstance(v, str):
+            bad += 1
+            continue
+        out[k] = v
+    if bad and log:
+        log(f"[术语] 跳过 {bad} 条非字符串条目")
+    return out
 
 
 def save(path: str | Path, terms: dict[str, str]) -> None:
+    """原子写：先写同目录临时文件再 os.replace。
+
+    旧实现直接 `p.write_text(...)`，进程在写一半时被杀（主人点取消、
+    机器断电）就会留下半个 json —— 下次 load 失败、术语全丢。
+    `os.replace` 在同一文件系统上是原子的，外面看到的要么是旧内容
+    要么是新内容，不会看到半截。
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(terms, ensure_ascii=False, indent=2,
-                            sort_keys=True), encoding="utf-8")
+    tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(terms, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, p)
 
 
 def merge(base: dict[str, str], extra: dict[str, str]) -> dict[str, str]:

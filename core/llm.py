@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import random
 import re
 import threading
@@ -47,6 +48,11 @@ from typing import Optional
 # 实测踩过的两个坑（Savior 19000 句跑出来的）：
 #   「抱歉，只是感觉太爽了！」      ← 只有"抱歉"，没有元话语 → 不是拒绝
 #   「我觉得对不起马修，可我就…」   ← 旧版按长度 >25 直接判死 → 不是拒绝
+# 单个 attempt 里最多为「限流」重试几次。配额按天重置的那种等不到，
+# 超过就认输交给兜底，避免整轮耗在 sleep 上（审计 P0-03）。
+_MAX_RATE_RETRIES = 6
+
+
 STRONG_RE = re.compile(
     "|".join([
         r"(作为(一[个名])?(AI|人工智能|语言模型|助手))",
@@ -58,6 +64,28 @@ STRONG_RE = re.compile(
         r"(i\s+(can'?t|cannot|won'?t|am unable to)\s+(help|assist|provide|comply|fulfil))",
         r"(i\s+must\s+(decline|refuse))",
     ]), re.I)
+
+# 上游网关的固定审核话术。这是**平台回的话**，不是模型在翻译，
+# 所以单独判，不参与「强弱信号 + 元话语」那套（那套是给模型自己
+# 说「我不能」准备的）。
+#
+# 实测 WorkBuddy 回的原文是：
+#   「抱歉，系统检测到您当前输入的信息存在敏感内容，我无法响应您的请求，
+#     请检查后重新输入。」
+# 旧 STRONG_RE 只列了「无法满足/协助/帮助/提供/完成/处理」，**没有「响应」**，
+# 于是这条最常见的拒绝语被判成「不是拒绝」→ 整批当解析失败，反复重试三轮
+# + 二分 + 24 次逐句，最后整批掉兜底。这比错翻更糟：它同时浪费了额度和时间。
+_UPSTREAM_REFUSAL_RE = re.compile(
+    # 必须带「请求/输入/信息」这类元话语，不能只靠「检测到」——
+    # 「系统检测到故障」是科幻游戏台词，「存在敏感内容的书我不看」
+    # 也是台词，单靠前半句会误杀。
+    r"(检测到.{0,16}(敏感|不当|违规).{0,16}(内容|信息|输入))"
+    r"|(存在敏感(内容|信息))"
+    r"|(无法响应.{0,6}(请求|输入|信息|提问))"
+    r"|(请检查后重新(输入|提交|发送))"
+    r"|(content\s*(policy|filter|guideline)s?)"
+    r"|(sensitive\s+content)",
+    re.I)
 
 # 元话语：这些词出现在译文里，说明它是在**评论请求**，不是在做台词。
 # 注意「内容」单用不算 —— 「这段内容太感人了」是台词。
@@ -111,6 +139,25 @@ def _is_rate_limited(exc: Exception) -> bool:
     return False
 
 
+def _is_unauthorized(exc: Exception) -> bool:
+    """是不是鉴权失败（401 / unauthorized / invalid token）。
+
+    不能简单用 `"401" in str(e)`：错误串里常带 request id、毫秒时间戳、
+    token 片段，随便一段含 401 就会误判，把一次普通的网络抖动当成
+    「token 过期」去 refresh，白掉一次往返。这里要求出现真正的错误码
+    或明确的鉴权字样。
+    """
+    s = str(exc)
+    low = s.lower()
+    if re.search(r"(?<!\d)401(?!\d)", s):          # 独立的三位 401
+        return True
+    for kw in ("unauthorized", "invalid token", "token expired",
+               "invalid_token", "unauthenticated", "authentication failed"):
+        if kw in low:
+            return True
+    return False
+
+
 def _reset_ts(exc: Exception) -> float:
     """从限流错误里扒出「几点重置」，转成时间戳。扒不到返回 0。
 
@@ -142,6 +189,12 @@ def looks_like_refusal(text: str, src: str = "") -> bool:
     """
     t = (text or "").strip()
     if not t:
+        return True
+
+    # 1.5) 上游网关的固定审核话术 —— 直接定案。
+    # 放在强信号之前，因为它判据更专一（只匹配平台自己会说的话），
+    # 误伤概率比 STRONG_RE 里的宽泛词还低。
+    if _UPSTREAM_REFUSAL_RE.search(t):
         return True
 
     # 2) 强信号直接定案
@@ -426,13 +479,31 @@ class Backend:
                         self._active_model = model
                     return out
                 except Exception as e:
-                    # token 过期就地换一次再重试
-                    if "401" in str(e) or "unauthorized" in str(e).lower():
-                        self._wb_acc = wbdirect.refresh(acc)
-                        return wbdirect.chat(self._wb_acc, model, msgs,
-                                             max_tokens=self.max_tokens,
-                                             temperature=self.temperature if temperature is None else temperature,
-                                             timeout=self.timeout)
+                    # token 过期就地换一次再重试。
+                    #
+                    # 两个坑（审计 P1-4）：
+                    # ① 旧代码 refresh 之后直接 `return`，把这个模型的失败
+                    #    变成了整条链的终点 —— 后面的 `_model_candidates()`
+                    #    一个都不试了。token 过期和模型配额是两回事，换完
+                    #    token 这个模型还不行，照样该继续试下一个。
+                    # ② 用子串 `"401" in str(e)` 会命中 token、request id、
+                    #    毫秒时间戳里的 "401"，把无关错误也当鉴权失败。
+                    if _is_unauthorized(e):
+                        try:
+                            self._wb_acc = wbdirect.refresh(acc)
+                            out = wbdirect.chat(self._wb_acc, model, msgs,
+                                                max_tokens=self.max_tokens,
+                                                temperature=self.temperature if temperature is None else temperature,
+                                                timeout=self.timeout)
+                            if model != self._active_model:
+                                self._active_model = model
+                            return out
+                        except Exception as e2:
+                            # 换完 token 还是失败：记下来，继续试下一个模型
+                            last_err = e2
+                            if _is_rate_limited(e2):
+                                self.mark_model_dead(model, _reset_ts(e2))
+                            continue
                     last_err = e
                     if _is_rate_limited(e):
                         # 该模型配额耗尽：标掉它，继续试下一个模型。
@@ -607,15 +678,64 @@ def _seq_wrap(texts: list[str]) -> list[str]:
     return [f"⟦S{i}⟧{t}" for i, t in enumerate(texts)]
 
 
+def finalize_one(src: str, got: str, st: dict, gt: dict) -> str:
+    """把模型给的一条译文，统一加工成「可以直接落缓存」的最终文本。
+
+    为什么必须收敛到一处
+    --------------------
+    这套加工（剥序号 → 还原控制码占位符 → 还原术语占位符 → strip →
+    判空 / 判原样返回 / 判拒绝语）原本散在 llm.py 的 7 条路径里：
+    主循环两处、alt 换模型、split 小批、half 二分、NV、GF、one 单句。
+    实测漏了三处，各自造成过真实事故：
+
+      - alt 分支（:965）用 zip 对齐、没走 `_decode_seq` → 模型换序时
+        A 的台词写进 B 嘴里，还带着 `⟦S0⟧` 前缀一起进游戏；
+      - NV 路径（:1206）没判 `_unchanged` → 谷歌/NV 抄一遍英文也当译文；
+      - half 路径（:1440）没判拒绝语 → 固定拒绝语被当成台词落缓存。
+
+    所以这里做成一件事，7 处全部调它，判据不可能再各自漂移。
+
+    :param src: 原文（用于原样返回 / 长度异常判定）
+    :param got: 模型原始输出（可能带 ⟦Sn⟧）
+    :param st:  `protect()` 返回的占位符表
+    :param gt:  `mask_glossary()` 返回的术语占位符表
+    :return: 最终译文；空串表示这条没翻成，调用方应交给下一道
+    """
+    if not got:
+        return ""
+    clean = strip_seq(got)
+    if not clean.strip():
+        return ""
+    if looks_like_refusal(clean, src):
+        return ""
+    text = unmask_glossary(restore(clean, st), gt).strip()
+    if not text or _unchanged(src, text):
+        return ""
+    return text
+
+
+def strip_seq(text: str) -> str:
+    """剥掉全部运输层序号 `⟦Sn⟧`。
+
+    必须用 `sub` 而不是 `sub(..., count=1)`：模型常惯性带出两个序号
+    （上一批的 `⟦S0⟧` + 这一批的 `⟦S0⟧`），只删第一个会留 `⟦S1⟧` 残串。
+    而 `restore()` 的占位符正则只认 `⟦数字⟧`，认不出 `⟦S1⟧` —— 残串就直接
+    写进游戏了（实测 A0-5 / A1 P0-2）。
+    """
+    return _SEQ_RX.sub("", text or "")
+
+
 def _decode_seq(outs: list[str], n: int) -> tuple[list[str], int]:
     """从模型输出里按序号归位。
 
     返回 `(dst_by_idx, n_tagged)`：
       - dst_by_idx[i] = 第 i 条原文的译文（已去掉序号前缀），未命中为空串；
-      - n_tagged = 成功提取到序号的输出条数。
+      - n_tagged = 序号有效且在范围内的输出条数。
 
-    若 n_tagged == 0，说明模型这轮没遵守序号协议（可能整个把 ⟦Sn⟧ 删了），
-    调用方应降级回 zip 顺序对齐，否则会误判整批失败。
+    若 n_tagged == 0，说明模型这轮没遵守协议（整个删了序号，或把序号
+    重编号成 `⟦S20⟧…` 之类的越界值）—— 调用方降级回 zip 顺序对齐。
+    **但降级时必须先用 `strip_seq()` 剥掉残留序号**，否则 `⟦S20⟧` 会原样
+    进译文（`restore()` 只认 `⟦数字⟧`，认不出 `⟦S20⟧`）。
     """
     dst = [""] * n
     n_tagged = 0
@@ -624,10 +744,66 @@ def _decode_seq(outs: list[str], n: int) -> tuple[list[str], int]:
         if not m:
             continue
         idx = int(m.group(1))
+        clean = strip_seq(got)
+        if not clean.strip():
+            continue
         if 0 <= idx < n and not dst[idx]:
-            dst[idx] = _SEQ_RX.sub("", got, count=1)
+            dst[idx] = clean
             n_tagged += 1
     return dst, n_tagged
+
+
+def _load_cache(path: Optional[str], log=None) -> dict:
+    """读译文缓存，并保证返回的一定是 `dict[str, str]`。
+
+    三件必须做的事（审计 P0-20 / P0-22）：
+
+    1. **类型校验**。文件顶层可能是 `[]`、`null`、甚至一个字符串（手改
+       过 / 别的工具写过）。旧代码直接 `self.cache = json.load(...)`，
+       之后一句 `self.cache[src] = dst` 就是 `TypeError: list indices must
+       be integers`，整个翻译阶段炸掉，而日志上只有一句没头没尾的报错。
+    2. **坏文件先备份再当空**。文件被截断（磁盘满 / 进程被杀在 `write`
+       中间）时 `json.load` 抛异常，旧代码静默 `self.cache = {}`，接着
+       一整轮重翻、最后 `os.replace()` 把原始半截文件也覆盖掉 —— 历史
+       译文**永久丢失**。备份成 `.broken` 至少还能手工抢救。
+    3. **值也校验**。`{"a": 123}` 这种会让 `it["dst"] = 123` 一路写进游戏。
+       非字符串的值直接丢掉，让它重翻。
+    """
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        bak = f"{path}.broken"
+        try:
+            shutil.copy2(path, bak)
+            msg = f"，已备份为 {os.path.basename(bak)}"
+        except Exception:
+            msg = "，备份失败"
+        if log:
+            log(f"[缓存] 读取失败（{type(e).__name__}: {str(e)[:80]}）{msg}，"
+                f"本次当空缓存处理")
+        return {}
+
+    if not isinstance(data, dict):
+        bak = f"{path}.broken"
+        try:
+            shutil.copy2(path, bak)
+            msg = f"，已备份为 {os.path.basename(bak)}"
+        except Exception:
+            msg = "，备份失败"
+        if log:
+            log(f"[缓存] 顶层不是对象（是 {type(data).__name__}）{msg}，"
+                f"本次当空缓存处理")
+        return {}
+
+    bad = [k for k, v in data.items() if not isinstance(v, str)]
+    for k in bad:
+        del data[k]
+    if bad and log:
+        log(f"[缓存] 丢掉 {len(bad)} 条非字符串译文（会让写回时崩）")
+    return data
 
 
 # ------------------------------------------------------------------- 结果
@@ -802,11 +978,7 @@ class Translator:
         # 指数退避到 60s 上限，配合降并发就能慢慢磨过去。
         self._rate_until = 0.0
         self._rate_streak = 0
-        if cache_path and os.path.exists(cache_path):
-            try:
-                self.cache = json.load(open(cache_path, encoding="utf-8"))
-            except Exception:
-                self.cache = {}
+        self.cache = _load_cache(cache_path, self.log)
 
     # ---------------------------------------------------------- 持久化
     def _save_cache(self):
@@ -878,30 +1050,53 @@ class Translator:
                 n=len(enc),
                 payload=json.dumps(enc_seq, ensure_ascii=False),
             )
-            try:
-                raw = self.backend.chat(system, user)
-            except Exception as e:
-                # 429 / 限流不是"内容问题"，重试只会烧光额度还更慢。
-                # The Last Sovereign 全量跑的时候，正是这条被当成普通异常
-                # 静默重试，导致整段整段地 deferred，日志上却只看到
-                # 「只返回 N/M 条」，完全看不出是限流。
-                if _is_rate_limited(e):
-                    with self._lock:
-                        self.stats["rate_limited"] += 1
-                    # 先换账号：配额是按账号算的，主账号撞限流时另几个往往还能用。
-                    # 全部账号都限流了才退避等待。
-                    if self._rotate_account():
-                        self.log("[限流] 换一个 WorkBuddy 账号继续"
-                                 f"（当前 {self.backend.describe_routing()}）")
+            # 限流重试放在**内层** while 里，不消耗 attempt。
+            #
+            # 审计 P0-03：旧代码把 429 的 `continue` 直接指向外层
+            # `for attempt in range(self.max_escalate)`，等于「限流一次就
+            # 烧掉一轮升级机会」。连着撞几次 429，3 轮很快就走完，主模型
+            # 一次成功的请求都没发出去，整批直接掉进 NVIDIA 兜底 ——
+            # 而兜底比主模型慢几十倍（实测单批 88 秒 vs 2 秒）。
+            # 更糟的是 `_rate_wait()` 的指数退避每次 2/4/8/16/32/60 秒，
+            # 7 次请求累计睡 182 秒，进度条一动不动。
+            #
+            # 限流是「等一下再来」的意思，不是「这个方法失败了」。所以给它
+            # 自己的计数器和上限，不占 attempt。
+            raw = None
+            rl_tries = 0
+            while raw is None:
+                try:
+                    raw = self.backend.chat(system, user)
+                except Exception as e:
+                    if _is_rate_limited(e):
+                        with self._lock:
+                            self.stats["rate_limited"] += 1
+                        rl_tries += 1
+                        if rl_tries > _MAX_RATE_RETRIES:
+                            # 真的等不到了（配额按天重置那种）。别无限耗下去，
+                            # 记清楚原因交给兜底 —— 至少日志上能看出是限流，
+                            # 而不是又一句「只返回 N/M 条」。
+                            last_err = (f"限流重试 {rl_tries} 次仍失败"
+                                        f"（{self.backend.describe_routing()}）")
+                            break
+                        # 先换账号：配额是按账号算的，主账号撞限流时另几个往往还能用。
+                        # 全部账号都限流了才退避等待。
+                        if self._rotate_account():
+                            self.log("[限流] 换一个 WorkBuddy 账号继续"
+                                     f"（当前 {self.backend.describe_routing()}）")
+                            continue
+                        wait = self._rate_wait()
+                        self.log(f"[限流] 所有账号都在限流，等待 {wait:.0f}s 后继续"
+                                 f"（第 {rl_tries}/{_MAX_RATE_RETRIES} 次；"
+                                 f"剩余 {len(remaining)} 句未翻；"
+                                 f"{self.backend.describe_routing()}）")
+                        time.sleep(wait)
                         continue
-                    wait = self._rate_wait()
-                    self.log(f"[限流] 所有账号都在限流，等待 {wait:.0f}s 后继续"
-                             f"（剩余 {len(remaining)} 句未翻；"
-                             f"{self.backend.describe_routing()}）")
-                    time.sleep(wait)
-                    continue
-                last_err = f"请求失败: {e}"
-                time.sleep(1.0 + attempt * 1.5 + random.random())
+                    # 非限流错误：交给外层的 attempt 递增（换更强的语境再试）
+                    last_err = f"请求失败: {e}"
+                    time.sleep(1.0 + attempt * 1.5 + random.random())
+                    break
+            if raw is None:
                 continue
 
             self._cool_down()      # 成功了，慢慢把限流退避档位降回来
@@ -943,11 +1138,17 @@ class Translator:
                             if fixed2 is None:
                                 continue
                             self.log(f"  主模型被拒，改由 {alt} 译出 {len(remaining)} 句")
-                            for s_, g_, (st_, gt_) in zip(remaining, fixed2, per_line):
-                                if not g_:
-                                    continue
-                                t2 = unmask_glossary(restore(g_, st_), gt_).strip()
-                                if t2 and not _unchanged(s_, t2):
+                            # **必须也走 _decode_seq**：换模型换的是「谁在翻」，
+                            # 不换协议 —— 新模型照样带 ⟦Sn⟧，而且实测常把顺序
+                            # 调过来。旧代码在这里用 zip 顺序对齐，于是 A 的
+                            # 台词写进 B 嘴里，还把 ⟦S0⟧ 前缀一起带进游戏
+                            # （审计 P0-01，端到端复现：pairs 出现
+                            # [('甲','⟦S0⟧甲译'),('乙','⟦S1⟧乙译')]）。
+                            dst2, tagged2 = _decode_seq(fixed2, len(remaining))
+                            src2 = dst2 if tagged2 else fixed2
+                            for s_, g_, (st_, gt_) in zip(remaining, src2, per_line):
+                                t2 = finalize_one(s_, g_, st_, gt_)
+                                if t2:
                                     done_map[s_] = t2
                             remaining = [s_ for s_ in remaining if s_ not in done_map]
                             last_err = f"{alt} 接手"
@@ -988,15 +1189,13 @@ class Translator:
                             if looks_like_refusal(got, src):
                                 continue
                             st, gt = per_line[i]
-                            text = unmask_glossary(restore(got, st), gt).strip()
-                            if text and not _unchanged(src, text):
+                            text = finalize_one(src, got, st, gt)
+                            if text:
                                 done_map[src] = text
                     else:
                         for src, got, (st, gt) in zip(remaining[:k], outs, per_line[:k]):
-                            if looks_like_refusal(got, src):
-                                continue
-                            text = unmask_glossary(restore(got, st), gt).strip()
-                            if text and not _unchanged(src, text):
+                            text = finalize_one(src, got, st, gt)
+                            if text:
                                 done_map[src] = text
                     remaining = [s_ for s_ in remaining if s_ not in done_map]
                 # 剩下的劈半再试（只一层，不递归）。劈开通常能绕开被掐的位置。
@@ -1020,26 +1219,19 @@ class Translator:
                         next_remaining.append(remaining[i])
                         continue
                     src = remaining[i]
-                    if looks_like_refusal(got, src):
-                        next_remaining.append(src)
-                        continue
                     st, gt = per_line[i]
-                    text = unmask_glossary(restore(got, st), gt).strip()
-                    # 原样返回 = 模型没翻（只是把英文抄了一遍）。当成未翻译，
-                    # 送去下一道兜底 —— 否则它会以「英文」形态落进缓存，
-                    # 永远显示原文（实测 Nano-control 里 300 句这么卡住的）。
-                    if _unchanged(src, text):
+                    # finalize_one 一次性做完：剥序号（含残留的多个）、
+                    # 还原控制码与术语占位符、判拒绝语、判原样返回。
+                    text = finalize_one(src, got, st, gt)
+                    if not text:
                         next_remaining.append(src)
                         continue
                     done_map[src] = text
                     got_any = True
             else:
                 for src, got, (st, gt) in zip(remaining, fixed, per_line):
-                    if looks_like_refusal(got, src):
-                        next_remaining.append(src)
-                        continue
-                    text = unmask_glossary(restore(got, st), gt).strip()
-                    if _unchanged(src, text):
+                    text = finalize_one(src, got, st, gt)
+                    if not text:
                         next_remaining.append(src)
                         continue
                     done_map[src] = text
@@ -1182,13 +1374,11 @@ class Translator:
                     out.append((srcs[i], ""))
                     continue
                 st, gt = per_line[i]
-                out.append((srcs[i],
-                            unmask_glossary(restore(got, st), gt).strip()))
+                out.append((srcs[i], finalize_one(srcs[i], got, st, gt)))
             return out
         out = []
         for s, got, (st, gt) in zip(srcs, outs, per_line):
-            text = unmask_glossary(restore(got, st), gt).strip()
-            out.append((s, text))
+            out.append((s, finalize_one(s, got, st, gt)))
         for s in srcs[len(out):]:
             out.append((s, ""))
         return out
@@ -1223,9 +1413,8 @@ class Translator:
 
         out: list[tuple[str, str]] = []
         for s, got, (st, gt) in zip(srcs, outs or [""] * len(srcs), per_line):
-            text = unmask_glossary(restore(got or "", st), gt).strip()
-            # 原样返回 = 没翻成（数字、符号之类），按失败处理交给下一层
-            if _unchanged(s, text):
+            text = finalize_one(s, got or "", st, gt)
+            if not text:
                 out.append((s, ""))
                 continue
             out.append((s, text))
@@ -1294,12 +1483,9 @@ class Translator:
                 continue
             got = outs[0]
             # 单句路径不发给模型序号，但模型可能惯性带 ⟦S0⟧，剥掉防残留。
-            got = _SEQ_RX.sub("", got, count=1)
-            if looks_like_refusal(got, src):
-                continue
-            text = unmask_glossary(restore(got, st), gt).strip()
-            # 原样返回 = 没翻成，交给下一道
-            if text and not _unchanged(src, text):
+            # 用 strip_seq 而不是 count=1：模型常带两个序号。
+            text = finalize_one(src, got, st, gt)
+            if text:
                 return text
         return ""
 
@@ -1367,10 +1553,8 @@ class Translator:
                 dst_seq, n_tagged = _decode_seq(outs, len(g))
                 src_outs = dst_seq if n_tagged else outs
                 for src, got, (st, gt) in zip(g, src_outs, per_line):
-                    if not got or looks_like_refusal(got, src):
-                        continue
-                    text = unmask_glossary(restore(got, st), gt).strip()
-                    if text and not _unchanged(src, text):
+                    text = finalize_one(src, got, st, gt)
+                    if text:
                         out[src] = text
             pending = [s for s in pending if s not in out]
             if len(pending) <= 1:
@@ -1417,22 +1601,15 @@ class Translator:
             return [(s_, "") for s_ in srcs]
         # 按序号归位；模型不配合时退回 zip 顺序对齐。
         dst_seq, n_tagged = _decode_seq(outs, len(srcs))
-        def _ok(src: str, got: str, st: dict, gt: dict) -> str:
-            if not got or looks_like_refusal(got, src):
-                return ""
-            text = unmask_glossary(restore(got, st), gt).strip()
-            # 原样返回 = 没翻成，留空交给下一道兜底
-            return "" if _unchanged(src, text) else text
-
         if n_tagged:
             out = []
             for i, got in enumerate(dst_seq):
                 st, gt = per_line[i]
-                out.append((srcs[i], _ok(srcs[i], got, st, gt)))
+                out.append((srcs[i], finalize_one(srcs[i], got, st, gt)))
             return out
         out = []
         for s_, got, (st, gt) in zip(srcs, outs, per_line):
-            out.append((s_, _ok(s_, got, st, gt)))
+            out.append((s_, finalize_one(s_, got, st, gt)))
         return out
 
     @staticmethod

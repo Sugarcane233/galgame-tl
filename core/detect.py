@@ -53,9 +53,47 @@ def normalize_input(p: str | os.PathLike) -> Path:
     raise FileNotFoundError(f"路径不存在: {p}")
 
 
+# 认「这一层像不像游戏根」的标记（下探时用）
+_ROOT_MARKERS = (
+    "game",            # Ren'Py
+    "www",             # MV
+    "data",            # MZ / VX Ace
+    "renpy",
+    "Game.ini",
+    "Game.exe",
+    "nw.dll",
+    "lib",
+)
+
+
+def _looks_like_root(p: Path) -> bool:
+    """这一层自己就带引擎标记？（用于下探）"""
+    try:
+        entries = {e.name for e in p.iterdir()}
+    except OSError:
+        return False
+    if any(m in entries for m in _ROOT_MARKERS):
+        return True
+    return any(e.endswith("_Data") for e in entries)
+
+
 def _smart_root(d: Path) -> Path:
     """从拖进来的目录往上/往下找真正的游戏根。
-    常见情况：用户拖的是 `GameDir/game` 或 `GameDir/www`，要回到 GameDir。
+
+    向上：用户拖的是 `GameDir/game` 或 `GameDir/www`，要回到 GameDir。
+
+    向下（审计 P2-4）：发行包常多套一层 ——
+        MyGame-1.0/            ← 用户拖这层
+            MyGame/            ← 引擎真正在这层
+                game/  lib/
+    旧实现只往上跳，于是 `MyGame-1.0` 这一层既没有 `game/` 也没有
+    `renpy/`，探测直接判 unknown。而 `engine_root()` 又指望
+    `det.data_dir` / 引擎标记来归一，两层互相等对方先做，结果谁都
+    没做 —— 同一份游戏拖外层和拖内层落到两个不同缓存，白烧几万条
+    额度（审计 P0-13）。
+
+    这里先往上退（无歧义），再看能不能往下探一层（有歧义所以加约束：
+    唯一子目录 + 该子目录自带标记 + 当前层自己不带标记）。
     """
     d = d.resolve()
     # 如果是 game/ 或 www/ 或 xxx_Data 的子目录，往上退
@@ -68,6 +106,17 @@ def _smart_root(d: Path) -> Path:
             d = d.parent
             continue
         break
+
+    # 向下探一层：只在「自己不像游戏根」且「恰好一个子目录、那个子目录像」
+    # 时采纳。多子目录不猜（可能是 `MyGame/` + `_CommonRedist/`，也可能
+    # 是用户把整个下载目录拖进来了）。
+    if not _looks_like_root(d):
+        try:
+            subs = [c for c in d.iterdir() if c.is_dir() and not c.name.startswith(".")]
+        except OSError:
+            subs = []
+        if len(subs) == 1 and _looks_like_root(subs[0]):
+            return subs[0]
     return d
 
 
@@ -357,9 +406,20 @@ def detect(path: str | os.PathLike) -> Detection:
         return det
     if _detect_vxace(root, det):
         return det
-    if _detect_rpgmaker(root, det):
-        return det
+    # Unity 要排在 rpgmaker 之前。
+    #
+    # 审计 P0-14：`_detect_rpgmaker` 只要看到 `Game.ini` 就返回 True，而
+    # `Game.ini` 不是 RPG Maker 独有的 —— 有些 Unity 打包工具、以及从
+    # RM 移植到 Unity 的项目都会留着它。旧的顺序里 rpgmaker 先返回，
+    # 于是这类游戏被当成 RPG Maker：`_data_dir()` 找不到 `System.json`
+    # 直接抛 RuntimeError，或者更糟 —— 找到某个同名目录，按错误的
+    # 结构去读 `Map*.json`，提取出 0 条却报告成功。
+    #
+    # Unity 的判据（`*_Data/` + `Managed/Assembly-CSharp.dll` + `*.assets`）
+    # 比「有个 Game.ini」强得多，所以让它先认领。
     if _detect_unity(root, det):
+        return det
+    if _detect_rpgmaker(root, det):
         return det
 
     # 都不匹配：给线索

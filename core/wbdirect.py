@@ -181,6 +181,8 @@ def chat_stream(acc: Account, model: str, messages: list[dict],
         "max_tokens": max_tokens,
         "temperature": temperature,
     }).encode("utf-8")
+    # 流是否正常收尾（见到 [DONE]）。上游掐断时应视为失败而不是「半句译文」。
+    saw_done = False
     req = urllib.request.Request(f"{acc.base}/v2/chat/completions", data=body,
                                  method="POST", headers=_headers(acc, True))
     try:
@@ -194,6 +196,7 @@ def chat_stream(acc: Account, model: str, messages: list[dict],
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            saw_done = True
             break
         try:
             obj = json.loads(data)
@@ -208,6 +211,9 @@ def chat_stream(acc: Account, model: str, messages: list[dict],
                 yield "reasoning", delta["reasoning_content"]
             if delta.get("content"):
                 yield "content", delta["content"]
+    # 把「有没有见到 [DONE]」作为最后一条事件交出去 —— 生成器没法返回值，
+    # 上层 `chat()` 要能区分「正常收尾」和「被掐断」。
+    yield "done", "1" if saw_done else "0"
 
 
 def chat(acc: Account, model: str, messages: list[dict],
@@ -215,6 +221,7 @@ def chat(acc: Account, model: str, messages: list[dict],
     """收完整个流，只返回 content（不含思维链）。"""
     parts: list[str] = []
     usage: dict = {}
+    saw_done = False
     for kind, text in chat_stream(acc, model, messages, max_tokens, temperature, timeout):
         if kind == "content":
             parts.append(text)
@@ -223,7 +230,15 @@ def chat(acc: Account, model: str, messages: list[dict],
                 usage = json.loads(text)
             except Exception:
                 pass
+        elif kind == "done":
+            saw_done = text == "1"
     out = "".join(parts).strip()
+    # 流没收尾就断了（实测上游掐断、代理超时、进程被杀都会这样）：
+    # 这时候 `out` 是半句台词，直接当译文交给上层就是「半截话进游戏」。
+    # 抛异常让上层按失败处理，交给下一轮/下一道兜底重来。
+    if not saw_done:
+        raise RuntimeError(
+            f"SSE 流未收到 [DONE] 就结束（已收 {len(out)} 字，疑上游掐断）")
     return out
 
 

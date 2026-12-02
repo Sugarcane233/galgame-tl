@@ -81,9 +81,12 @@ class Worker(QObject):
     done = Signal(object)          # PipelineResult
     failed = Signal(str)
 
-    def __init__(self, opts: PipelineOptions):
+    def __init__(self, opts: PipelineOptions | None = None, fn=None):
         super().__init__()
         self.opts = opts
+        # P0-06：术语表生成这类长任务也丢进线程跑，靠 fn 挂一个自定义入口，
+        # 不用再复制一套 QThread 样板。
+        self._fn = fn
         self._stop = threading.Event()
         self._pipe: Pipeline | None = None
 
@@ -92,6 +95,10 @@ class Worker(QObject):
 
     def run(self):
         try:
+            if self._fn is not None:
+                result = self._fn(self._emit, self._stop)
+                self.done.emit(result)
+                return
             self._pipe = Pipeline(
                 self.opts,
                 emit=self._emit,
@@ -218,6 +225,9 @@ class MainWindow(QMainWindow):
         # 下拉里的模型来自哪个来源：workbuddy / custom。
         # 切到自定义端点时靠它判断要不要清空旧列表。
         self._models_owner = "workbuddy"
+        # P1-6：每个来源各自的 (base_url, api_key)，切走时存、切回时恢复
+        self._src_cfg: dict[int, tuple[str, str]] = {}
+        self._prev_source: int | None = None
 
         # 运行页的实时统计（on_progress 里更新）
         self._t0 = 0.0
@@ -665,23 +675,42 @@ class MainWindow(QMainWindow):
     GLOSSARY_PATH = Path(__file__).resolve().parent / "glossary.json"
 
     def _load_glossary_file(self) -> dict[str, str]:
-        try:
-            d = json.loads(self.GLOSSARY_PATH.read_text(encoding="utf-8"))
-            return {str(k): str(v) for k, v in d.items()}
-        except Exception:
-            return {}
+        # 走 core.glossary.load：它会校验顶层是 dict、坏文件改名成 .broken、
+        # 跳过非字符串条目。旧实现 `except: return {}` 会把损坏的术语表
+        # 静默当成空表，随后 gui 保存时覆盖写 —— 人工术语不可逆丢失
+        # （审计 P0-10）。
+        from core import glossary as gl
+        return gl.load(self.GLOSSARY_PATH, log=self.log)
 
     def _save_glossary_file(self):
+        # 原子写：写临时文件再 os.replace，避免进程在写一半时被杀留下
+        # 半个 json，导致下次启动读不出来。
+        from core import glossary as gl
         try:
-            self.GLOSSARY_PATH.write_text(
-                json.dumps(self.glossary, ensure_ascii=False, indent=2), encoding="utf-8")
+            gl.save(self.GLOSSARY_PATH, self.glossary)
         except Exception as e:
             self.log(f"[术语] 保存失败: {e}")
 
     # -------------------------------------------------------- 设置持久化
+    def _int_setting(self, s: QSettings, key: str, default: int) -> int:
+        """读一个整数配置项。
+
+        P0-07：配置文件里的数值被手改成非数字时，裸 int() 会抛 ValueError，
+        而且崩在 __init__ 里、每次都崩，用户自己修不回来。非法值回退默认，
+        并把修正后的值写回配置，下次启动就干净了。
+        """
+        try:
+            return int(s.value(key, default))
+        except (TypeError, ValueError):
+            self.log(f"[设置] {key} 不是合法数字，已回退到 {default}")
+            s.setValue(key, default)
+            return default
+
     def _load_settings(self):
         s = self.settings
-        idx = int(s.value("source", 0))
+        idx = self._int_setting(s, "source", 0)
+        # 来源索引越界时 setCurrentIndex 不报错但下面的分支会走错，先夹住
+        idx = 0 if idx < 0 or idx > 2 else idx
         self.source_combo.setCurrentIndex(idx)
         if idx == 0:
             self.base_edit.setText("workbuddy:")
@@ -689,24 +718,35 @@ class MainWindow(QMainWindow):
             self.key_edit.setEnabled(False)
             self.key_edit.setPlaceholderText("直连模式不需要（自动读 DSH 登录态）")
         else:
-            self.base_edit.setText(s.value("base_url", ""))
-            self.key_edit.setText(s.value("api_key", ""))
+            # P1-6：优先读本来源自己的存档，没有才回退到旧的通用键（兼容老配置）
+            self.base_edit.setText(s.value(f"base_url_{idx}", s.value("base_url", "")))
+            self.key_edit.setText(s.value(f"api_key_{idx}", s.value("api_key", "")))
         if s.value("model"):
             self.model_combo.setCurrentText(s.value("model"))
-        self.batch_spin.setValue(int(s.value("batch", 20)))
-        self.ab_spin.setValue(int(s.value("retries", 3)))
-        self.conc_spin.setValue(int(s.value("concurrency", 4)))
+        self.batch_spin.setValue(self._int_setting(s, "batch", 20))
+        self.ab_spin.setValue(self._int_setting(s, "retries", 3))
+        self.conc_spin.setValue(self._int_setting(s, "concurrency", 4))
         self.port_check.setChecked(s.value("port_to_linux", "false") == "true")
         self.nv_check.setChecked(s.value("nv_fallback", "true") == "true")
         self.gf_check.setChecked(s.value("gf_fallback", "true") == "true")
         self.simp_check.setChecked(s.value("simplify", "true") == "true")
+        # P1-7：这三个复选框以前没进持久化，每次启动都回到硬编码默认值
+        self.dry_check.setChecked(s.value("dry_run", "false") == "true")
+        self.shortcut_check.setChecked(s.value("make_shortcut", "true") == "true")
+        self.unity_rt_check.setChecked(s.value("unity_runtime", "false") == "true")
         self.last_dir = s.value("last_dir", str(Path.home()))
 
     def _save_settings(self):
         s = self.settings
-        s.setValue("source", self.source_combo.currentIndex())
+        idx = self.source_combo.currentIndex()
+        s.setValue("source", idx)
         s.setValue("base_url", self.base_edit.text())
         s.setValue("api_key", self.key_edit.text())
+        # P1-6：按来源分键各存一份，否则 WorkBuddy 网关和自定义端点互相覆盖，
+        # 切走再切回来自定义地址/key 就没了。
+        if idx:
+            s.setValue(f"base_url_{idx}", self.base_edit.text())
+            s.setValue(f"api_key_{idx}", self.key_edit.text())
         s.setValue("model", self.model_combo.currentText())
         s.setValue("batch", self.batch_spin.value())
         s.setValue("retries", self.ab_spin.value())
@@ -715,12 +755,33 @@ class MainWindow(QMainWindow):
         s.setValue("nv_fallback", "true" if self.nv_check.isChecked() else "false")
         s.setValue("gf_fallback", "true" if self.gf_check.isChecked() else "false")
         s.setValue("simplify", "true" if self.simp_check.isChecked() else "false")
+        # P1-7：三个复选框补进持久化
+        s.setValue("dry_run", "true" if self.dry_check.isChecked() else "false")
+        s.setValue("make_shortcut", "true" if self.shortcut_check.isChecked() else "false")
+        s.setValue("unity_runtime", "true" if self.unity_rt_check.isChecked() else "false")
         s.setValue("last_dir", getattr(self, "last_dir", str(Path.home())))
 
     def closeEvent(self, e):
         self._save_settings()
+        # P0-04b：只 stop 不 quit/wait，窗口销毁时线程还挂在事件循环上。
+        # 先通知协作式停止，再让事件循环退出并等它真结束。
         if self.worker:
             self.worker.stop()
+        if self.thread and self.thread.isRunning():
+            self.thread.quit()
+            if not self.thread.wait(5000):
+                # 线程没停住就绝不能关窗：后面 MainWindow 析构会连带
+                # QThread 一起回收，直接 abort（QThread: Destroyed while running）。
+                QMessageBox.warning(
+                    self, "还在收尾",
+                    "后台任务还没停下来，现在关闭会丢掉正在写回的内容。\n"
+                    "等日志出现「完成 / 崩溃」再关，或稍等几秒重试。")
+                e.ignore()
+                return
+            self._retire_thread()
+        elif self.thread is not None:
+            # 线程已经停了但还没交还对象：顺手清掉，别留悬空引用
+            self._retire_thread()
         super().closeEvent(e)
 
     # ------------------------------------------------------------ 探测
@@ -748,6 +809,13 @@ class MainWindow(QMainWindow):
             self._fill_models_from_vault("网关需要 token，模型列表先借用直连账号的目录")
 
     def _on_source_changed(self, idx: int):
+        # P1-6：切换来源前先把「上一个来源」的地址和 key 记下来，
+        # 切回来时原样恢复，不再一刀清空。
+        prev = getattr(self, "_prev_source", None)
+        if prev is not None and prev != idx:
+            self._src_cfg[prev] = (self.base_edit.text(), self.key_edit.text())
+        self._prev_source = idx
+
         if idx == 0:
             # 直连模式：不需要填地址和 key，凭据从 DSH 的 vault 读
             self.base_edit.setText("workbuddy:")
@@ -760,12 +828,21 @@ class MainWindow(QMainWindow):
             self.base_edit.setEnabled(True)
             self.key_edit.setEnabled(True)
             self.key_edit.setPlaceholderText("粘贴插件网关的 Bearer token")
-            self._autodetect_gateway()
+            if idx in self._src_cfg:
+                base, key = self._src_cfg[idx]
+                self.base_edit.setText(base)
+                self.key_edit.setText(key)
+            else:
+                self._autodetect_gateway()
         else:
             self.base_edit.setEnabled(True)
             self.key_edit.setEnabled(True)
             self.key_edit.setPlaceholderText("sk-…（本地端点可留空）")
-            if not self.base_edit.text() or self.base_edit.text().startswith("workbuddy:"):
+            if idx in self._src_cfg:
+                base, key = self._src_cfg[idx]
+                self.base_edit.setText(base)
+                self.key_edit.setText(key)
+            elif not self.base_edit.text() or self.base_edit.text().startswith("workbuddy:"):
                 self.base_edit.setText("http://127.0.0.1:11434/v1")
             # 上一批是 WorkBuddy 的模型名，留着会让人以为这个端点也支持，
             # 实际请求会 404。清空后提示重新探测。
@@ -851,7 +928,15 @@ class MainWindow(QMainWindow):
             self._msg("先填 Base URL")
             return
         be = Backend("probe", base, "", self.key_edit.text().strip(), timeout=15)
-        models = be.list_models()
+        # P0-05：异常从槽函数穿出去会直接终止进程，必须就地接住
+        try:
+            models = be.list_models()
+        except Exception as e:
+            self.log(f"[探测] 读模型列表失败: {type(e).__name__}: {e}")
+            models = []
+            if self._models_owner == "workbuddy":
+                # WorkBuddy 的目录是通用的，退回 vault 借一份，下拉不至于空着
+                self._fill_models_from_vault("自定义端点探测失败，先借用 WorkBuddy 的模型目录")
         self.model_combo.clear()
         if models:
             self._models_owner = "custom"
@@ -900,6 +985,9 @@ class MainWindow(QMainWindow):
         try:
             self.detection = detect(path)
         except Exception as e:
+            # P1-1：识别失败必须清掉上一份结果，否则「开始汉化」会拿旧引擎/旧根目录去跑，
+            # 把上一个游戏的文件写坏。
+            self.detection = None
             self.info.setText(f"识别失败：{e}")
             self.log(f"[识别] 失败: {e}")
             return
@@ -972,6 +1060,10 @@ class MainWindow(QMainWindow):
 
         需要先有文本，所以这里先跑一次 detect+extract 拿 items，问模型，
         生成后弹预览让主人勾选，再存进 glossary.json。
+
+        P0-06：整段以前在主线程同步跑，提取 + 逐个名词问模型能卡几分钟，
+        界面直接白屏；一旦抛异常还会穿出槽函数把进程带走。现在只在这里做
+        校验，真正的活儿丢进 Worker（和 on_start 同一套线程模式）。
         """
         if not self.current_target:
             QMessageBox.information(self, "还没有游戏",
@@ -980,6 +1072,9 @@ class MainWindow(QMainWindow):
         if not self.detection or not self.detection.ok:
             QMessageBox.warning(self, "引擎没识别出来",
                                 "先在日志里看识别线索，确认能提取文本再生成术语表。")
+            return
+        if self.thread is not None and self.thread.isRunning():
+            self._msg("有任务正在跑，等它结束再生成术语表。")
             return
         base = self.base_edit.text().strip()
         model = self.model_combo.currentText().strip()
@@ -998,38 +1093,61 @@ class MainWindow(QMainWindow):
         if not self._preflight(backend):
             return
 
-        self.log("[术语] 先提取文本…")
-        opts = PipelineOptions(target=self.current_target, backend=backend)
-        p = Pipeline(opts, emit=self._on_pipeline_emit)
-        # prepare 不能漏：VX Ace 要在这里解 Game.rgss3a，没有它 extract 拿不到 Data/*.rvdata2
-        p.run(steps=["detect", "prepare", "extract"])
-        items = p.items
-        if not items:
-            QMessageBox.warning(self, "没有文本", "没能从游戏里提取到文本，无法分析术语。")
-            return
-        self.log(f"[术语] 提取到 {len(items)} 条")
+        target = self.current_target
+        det = self.detection
+        existing = dict(self.glossary)
+        # 主线程先取好文案，子线程里不碰控件
+        self.auto_gloss_btn.setEnabled(False)
+        self.btn_start.setEnabled(False)
+        self.log("[术语] 后台开始：先把台词提取出来…")
 
-        from core import glossary as gl
-        self.log("[术语] 分析台词里的专有名词…（会调用模型）")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            merged = gl.build(backend, items,
-                              root=p.det.root if p.det else self.detection.root,
-                              engine=p.det.engine if p.det else self.detection.engine,
-                              existing=self.glossary, log=self.log)
-        except Exception as e:
-            self.log(f"[术语] 生成失败: {e}")
-            QMessageBox.warning(self, "生成失败", f"{type(e).__name__}: {e}")
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
+        def work(emit, stop_flag):
+            """在 Worker 线程里跑：提取 → 让模型看专有名词。返回 dict。"""
+            opts = PipelineOptions(target=target, backend=backend)
+            p = Pipeline(opts, emit=emit,
+                         should_stop=lambda: stop_flag.is_set())
+            # prepare 不能漏：VX Ace 要在这里解 Game.rgss3a，没有它 extract 拿不到 Data/*.rvdata2
+            p.run(steps=["detect", "prepare", "extract"])
+            items = p.items
+            if not items:
+                return {"error": "没能从游戏里提取到文本，无法分析术语。"}
+            emit("log", f"[术语] 提取到 {len(items)} 条")
+            from core import glossary as gl
+            emit("log", "[术语] 分析台词里的专有名词…（会调用模型）")
+            merged = gl.build(
+                backend, items,
+                root=p.det.root if p.det else det.root,
+                engine=p.det.engine if p.det else det.engine,
+                existing=existing,
+                log=lambda m: emit("log", m),
+            )
+            return {"merged": merged}
 
+        self.thread = QThread()
+        self.worker = Worker(fn=work)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.log.connect(self.log)
+        self.worker.done.connect(self._on_glossary_done)
+        self.worker.failed.connect(self._on_glossary_failed)
+        self.thread.start()
+
+    def _on_glossary_done(self, payload):
+        """术语生成结束（主线程）：恢复按钮，走勾选 → 保存。"""
+        self._cleanup_thread()
+        self.auto_gloss_btn.setEnabled(True)
+        self.btn_start.setEnabled(True)
+        if not isinstance(payload, dict) or "merged" not in payload:
+            reason = (payload or {}).get("error", "未知原因") if isinstance(payload, dict) else payload
+            self.log(f"[术语] 生成中止: {reason}")
+            QMessageBox.warning(self, "没有文本", str(reason))
+            return
+        merged = payload["merged"]
         new = {k: v for k, v in merged.items() if k not in self.glossary}
         if not new:
             QMessageBox.information(self, "没有新发现",
                                     f"现有 {len(self.glossary)} 条已经覆盖了能识别到的专有名词。")
             return
-
         picked = self._pick_terms(new)
         if picked is None:
             self.log("[术语] 已取消，未改动术语表")
@@ -1038,6 +1156,14 @@ class MainWindow(QMainWindow):
         self._save_glossary_file()
         self.glossary_btn.setText(f"编辑术语表 · {len(self.glossary)} 条")
         self.log(f"[术语] 新增 {len(picked)} 条，共 {len(self.glossary)} 条（已保存）")
+
+    def _on_glossary_failed(self, msg: str):
+        """术语生成抛异常（主线程）：兜住异常，别让它穿出槽函数。"""
+        self._cleanup_thread()
+        self.auto_gloss_btn.setEnabled(True)
+        self.btn_start.setEnabled(True)
+        self.log(f"[术语] 生成失败: {msg}")
+        QMessageBox.warning(self, "生成失败", msg[:800])
 
     def _on_pipeline_emit(self, kind, payload):
         """把流水线的事件接到界面上（同步调用，不走线程）。"""
@@ -1082,7 +1208,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 预检
     def _preflight(self, backend: Backend) -> bool:
         base = backend.base_url
-        models = backend.list_models()
+        # P0-05：list_models 抛异常时整个槽函数会炸穿，这里吞掉并当成「不支持 /models」，
+        # 交给后面的最小 chat 探测判定端点死活。
+        try:
+            models = backend.list_models()
+        except Exception as e:
+            self.log(f"[预检] 读模型列表出错（{type(e).__name__}: {e}），改用 chat 探测")
+            models = []
         if models:
             self.log(f"[预检] 端点正常，{len(models)} 个模型可用")
             if backend.model not in models:
@@ -1106,6 +1238,12 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 运行
     def on_start(self):
+        if self.thread is not None and self.thread.isRunning():
+            # P0-04：上一轮线程还没收干净就新建，旧 QThread 的引用会被覆盖
+            # 并在 GC 时被析构 → 进程 abort。先拦住。
+            self._msg("上一轮任务还在收尾，等它结束再开始。")
+            return
+        self._stop_stop_timer()
         if not self.current_target:
             self._msg("先把游戏拖进来")
             return
@@ -1187,6 +1325,18 @@ class MainWindow(QMainWindow):
             self.log("[取消] 正在通知流水线停止…（已翻好的会保留在缓存里）")
             self.worker.stop()
             self.btn_stop.setEnabled(False)
+            # P1-2：线程若在预期时间内没退出，按钮会一直灰着、界面像死了。
+            # 加一个超时复位，给主人一个明确反馈而不是干等。
+            self._stop_stop_timer()
+            self._stop_timer = QTimer(self)
+            self._stop_timer.setSingleShot(True)
+            self._stop_timer.timeout.connect(self._on_stop_timeout)
+            self._stop_timer.start(15000)
+
+    def _on_stop_timeout(self):
+        """取消后迟迟没结束：把按钮放开，避免界面看起来死锁。"""
+        self.btn_stop.setEnabled(True)
+        self.log("[取消] 15 秒内没停下来（可能卡在网络请求上），按钮已放开，可再点一次取消。")
 
     STAGE_LABEL = {
         "detect": "识别引擎", "prepare": "准备（解包/反编译）",
@@ -1229,7 +1379,16 @@ class MainWindow(QMainWindow):
             elapsed = max(1e-6, time.monotonic() - self._t0)
             self.stat_speed.set_value(f"{done / elapsed:.1f}")
 
+    def _stop_stop_timer(self):
+        """P1-2：任务正常结束（或被关窗）时把取消超时计时器收掉。"""
+        t = getattr(self, "_stop_timer", None)
+        if t is not None:
+            t.stop()
+            t.deleteLater()
+            self._stop_timer = None
+
     def on_done(self, result):
+        self._stop_stop_timer()
         self._cleanup_thread()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -1251,6 +1410,7 @@ class MainWindow(QMainWindow):
             self.info.setText(self.info.text() + f"\n\n❌ {result.error}")
 
     def on_failed(self, msg: str):
+        self._stop_stop_timer()
         self._cleanup_thread()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -1263,10 +1423,33 @@ class MainWindow(QMainWindow):
         """跑完自动切到运行页看总结，省得主人自己点。"""
         self.nav.select(1)
 
-    def _cleanup_thread(self):
-        if self.thread:
-            self.thread.quit()
-            self.thread.wait(3000)
+    def _cleanup_thread(self) -> bool:
+        """收线程。返回 True 表示线程确实停了、引用已清空。
+
+        P0-04：wait() 的返回值以前被忽略，线程没停也照样置 None，
+        窗口/属性一释放，QThread 就在运行中被析构 → "Destroyed while thread
+        is still running" → abort。现在没停住就保留引用，等它自己结束。
+        """
+        th = self.thread
+        if th is not None and th.isRunning():
+            th.quit()
+            if not th.wait(5000):
+                self.log("[线程] 后台线程 5 秒内没退出，保留引用等它自然结束"
+                         "（强行回收会让进程 abort）")
+                return False
+        self._retire_thread()
+        return True
+
+    def _retire_thread(self):
+        """线程已确认停止后，用 deleteLater 交还对象，而不是等 GC 撞上运行中的线程。
+
+        P1-10：Worker/QThread 每轮都换新的，不 deleteLater 会一轮泄漏一组。
+        """
+        wk, th = self.worker, self.thread
+        if wk is not None:
+            wk.deleteLater()
+        if th is not None:
+            th.deleteLater()
         self.thread = None
         self.worker = None
 

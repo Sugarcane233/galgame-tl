@@ -81,13 +81,25 @@ class GameEntry:
 
     @classmethod
     def from_dict(cls, d: dict) -> "GameEntry":
+        # `added_at` 必须防御性转换（审计 P0-08）。
+        #
+        # 旧代码是 `float(d.get("added_at") or time.time())`：字符串 "昨天"
+        # 会抛 ValueError，`from_dict` 又在 `load()` 的循环里没有 try，
+        # 于是**整个库读不出来**，接着 `save()` 把空库写回去 —— 用户
+        # 攒了几十条游戏记录的库就这么没了。手改过 / 别的工具写过的
+        # json 里出现非数字时间戳完全可能。
+        raw_t = d.get("added_at")
+        try:
+            added = float(raw_t) if raw_t is not None else time.time()
+        except (TypeError, ValueError):
+            added = time.time()
         return cls(
-            path=str(d.get("path", "")),
-            title=str(d.get("title", "")),
-            engine=str(d.get("engine", "")),
-            variant=str(d.get("variant", "")),
-            added_at=float(d.get("added_at") or time.time()),
-            note=str(d.get("note", "")),
+            path=str(d.get("path", "") or ""),
+            title=str(d.get("title", "") or ""),
+            engine=str(d.get("engine", "") or ""),
+            variant=str(d.get("variant", "") or ""),
+            added_at=added,
+            note=str(d.get("note", "") or ""),
         )
 
 
@@ -125,6 +137,16 @@ class GameStatus:
 
 # ------------------------------------------------------------------ 读写
 
+def _log_skip(n: int) -> None:
+    """记一条「有几条库记录读不出来」。不打断使用，只留痕。"""
+    try:
+        p = data_dir() / "library.log"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 跳过 {n} 条坏记录\n")
+    except Exception:
+        pass
+
+
 def load() -> list[GameEntry]:
     p = library_path()
     try:
@@ -142,9 +164,21 @@ def load() -> list[GameEntry]:
     if not isinstance(items, list):
         return []
     out: list[GameEntry] = []
+    skipped = 0
     for d in items:
-        if isinstance(d, dict) and d.get("path"):
+        if not (isinstance(d, dict) and d.get("path")):
+            continue
+        # 单条坏掉不能连累整库：修不了就跳过这一条。
+        # （from_dict 现在已防御，这里是第二道保险 —— 未来加了字段同样有效。）
+        try:
             out.append(GameEntry.from_dict(d))
+        except Exception:
+            skipped += 1
+    if skipped:
+        try:
+            _log_skip(skipped)
+        except Exception:
+            pass
     return out
 
 

@@ -594,7 +594,18 @@ def build_dictionary(cache: dict[str, str], out_dir: Path,
         if not v or not v.strip():
             continue
         k2 = _sanitize_key(k)
-        v2 = _sanitize_key(v)
+        # **译文不能走 _sanitize_key**（审计 A7-B1）。
+        #
+        # `_sanitize_key` 是给「原文」用的：它会剥掉 Fungus 运行时标记
+        # （`{w=1}` `{s=100}` 之类）。原文里的标记游戏不会读到，剥掉才对；
+        # 但**译文里是中文，本来就没有这些标记**，走一遍只会被别的规则
+        # 误伤 —— 实测译文含 `=`（比如「攻击力=100」这种带设定的台词）
+        # 会被整条丢掉，玩家看到英文原文。
+        #
+        # 译文只需要两件事：① 不能含裸换行（XUnity 词表一行一条）；
+        # ② 首尾空白去掉。`=` 本身是允许的 —— XUnity 按**第一个** `=`
+        # 切分，译文里再出现等号属于值的一部分，不影响解析。
+        v2 = " ".join((v or "").replace("\r\n", "\n").split("\n")).strip()
         if not k2 or not v2:
             if _strip_cmds(k).strip():
                 n_bad_key += 1

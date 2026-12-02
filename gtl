@@ -49,11 +49,14 @@ def _load_glossary(p):
     # 不存在就当空表，不要报错。
     if not path.exists():
         return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception as e:
-        print(f"术语表读不了（{e}），当成空表继续")
-        return {}
+    # 走 core.glossary.load：顶层非 dict / 内容损坏都会备份成 .broken 并
+    # 明确提示，不再静默返回空表（那样后续 save 会把人工术语覆盖掉）。
+    from core import glossary as gl
+    terms = gl.load(path, log=print)
+    if not terms and path.stat().st_size > 4:
+        print(f"！术语表 {path} 读出来是空的，原文件可能有问题（见上方提示）")
+        print("  继续用空表也能跑，但请先确认 .broken 备份里没有你要的词条。")
+    return terms
 
 
 def cmd_detect(a):

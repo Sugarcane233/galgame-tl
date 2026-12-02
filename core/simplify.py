@@ -61,10 +61,43 @@ def to_simplified(s: str) -> str:
         return s
 
 
+def _split_ctrl(text: str) -> list[tuple[bool, str]]:
+    """把字符串切成 [(是不是控制码, 片段)]。
+
+    为什么要切（审计 A1 P1-9）
+    -------------------------
+    RPG Maker 的控制码里**可以带文字参数**，例如把文字颜色设成某个中文名，
+    或者用花括号做变量插值。这些都是**游戏引擎的 key**，必须逐字节保持原样。
+    旧实现把整串丢给 zhconv，繁体参数会被改成简体，游戏查不到这个 key，
+    显示成空白或直接报错。
+
+    所以按控制码切成片段，只对「非控制码」的片段做简繁转换。
+    """
+    # 覆盖 RPG Maker / Ren'Py 常见的几种反斜杠命令、花括号、尖括号标记。
+    # 不把普通方括号算进来 —— 太宽，会把台词里的 [笑] 也当控制码。
+    tokens = re.split(r"(\\[A-Za-z]+\[[^\]]*\]|\\[A-Za-z]+<[^>]*>|\{[^{}]*\})", text)
+    out: list[tuple[bool, str]] = []
+    for i, tok in enumerate(tokens):
+        if not tok:
+            continue
+        # split 带捕获组时，奇数位就是匹配到的分隔符
+        out.append((i % 2 == 1, tok))
+    return out
+
+
+def _simplify_outside_ctrl(text: str) -> str:
+    """只转控制码之外的部分。"""
+    parts = []
+    for is_ctrl, seg in _split_ctrl(text):
+        parts.append(seg if is_ctrl else to_simplified(seg))
+    return "".join(parts)
+
+
 def clean_mapping(mapping: dict[str, str], log=None) -> tuple[dict[str, str], int]:
     """批量清洗 {原文: 译文}，返回 (新字典, 改了几条)。
 
     只改**译文**，原文永远不动 —— 原文是回填时的 key，动了就对不上游戏数据。
+    译文里的控制码参数同样不动（见 `_split_ctrl`）。
     """
     out: dict[str, str] = {}
     changed = 0
@@ -72,7 +105,7 @@ def clean_mapping(mapping: dict[str, str], log=None) -> tuple[dict[str, str], in
         if not isinstance(v, str):
             out[k] = v
             continue
-        nv = to_simplified(v)
+        nv = _simplify_outside_ctrl(v)
         if nv != v:
             changed += 1
         out[k] = nv

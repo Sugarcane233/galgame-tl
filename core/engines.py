@@ -440,6 +440,10 @@ def _iter_ui_strings(path: Path):
 
     Ren'Py 把这些也收进 strings 表（screens.rpy 里 Back / Save / Prefs 那些）。
     不收的话菜单栏和存档界面还是英文。
+
+    yield 的第 4 项是**同一物理行内的序号**（从 0 起）——P0-31：同一行写两个
+    `_('...')` 时，只用 (file, line) 做 id 会让它们撞成同一个 id，缓存 /
+    strings 表只留一条，菜单永久漏句。
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -452,6 +456,7 @@ def _iter_ui_strings(path: Path):
     # `_UI_STRING_RE` 里 `\s*` 已含换行，整文件扫才不会漏。
     pos = 0
     n = len(text)
+    line_seq: dict[int, int] = {}
     while pos < n:
         m = _UI_STRING_RE.search(text, pos)
         if not m:
@@ -475,7 +480,11 @@ def _iter_ui_strings(path: Path):
         line_start = text.rfind("\n", 0, m.start()) + 1
         if text[line_start:m.start()].lstrip().startswith("#"):
             continue
-        yield text.count("\n", 0, m.start()) + 1, "", txt
+        ln = text.count("\n", 0, m.start()) + 1
+        # 同行内的第几个匹配（0 起），用于给 id 去重
+        seq = line_seq.get(ln, 0)
+        line_seq[ln] = seq + 1
+        yield ln, "", txt, seq
 
 
 def _cjk_face_index(path: str) -> Optional[int]:
@@ -633,9 +642,10 @@ class RenPyAdapter(EngineAdapter):
                 })
             # 界面文案 `_("Back")`（screens.rpy 的按钮、gui.rpy 的提示等）。
             # 与 say 行不重叠：`_()` 不会出现在对话语法位置。
-            for ln, _who, src in _iter_ui_strings(p):
+            for ln, _who, src, seq in _iter_ui_strings(p):
                 items.append({
-                    "id": f"{rel}:{ln}#ui",
+                    # P0-31: 同行第 2 个起加序号，否则同 id 撞车只留一条
+                    "id": f"{rel}:{ln}#ui" + (f".{seq}" if seq else ""),
                     "src": src,
                     "who": "",
                     "label": "",
@@ -659,9 +669,10 @@ class RenPyAdapter(EngineAdapter):
                 # 官方 translate 不收集、正式发行也不翻译，跟着跳过。
                 if p.name == "00console.rpy":
                     continue
-                for ln, _w, src in _iter_ui_strings(p):
+                for ln, _w, src, seq in _iter_ui_strings(p):
                     items.append({
-                        "id": f"{rel}:{ln}#ui",
+                        # P0-31: 同上，同行第 2 个起带序号
+                        "id": f"{rel}:{ln}#ui" + (f".{seq}" if seq else ""),
                         "src": src,
                         "who": "",
                         "label": "",
@@ -1139,11 +1150,17 @@ class RPGMakerAdapter(EngineAdapter):
         文件名固定走 `_bak_data/Quests.txt` 为基准（和 json 一样避免叠加）。
         """
         pairs: list[tuple[int, str, str]] = []
+        # P0-27: 只处理 Quests.txt 自己的条目 —— 否则 Items.json 里
+        # path 形如 `<数字>/<kind>` 的条目会被误写进 Quests.txt 第 0 行，
+        # 把 `<quest 1:...>` 任务头和 BOM 一起糊掉。
+        items = [it for it in items if it.get("file") == "Quests.txt"]
         for it in items:
             d = it.get("dst") or ""
             if not d.strip() or d == it["src"]:
                 continue
-            rest = it["path"][len("Quests.txt"):].lstrip("/")
+            # 用 removeprefix 而不是定长切片：切片不校验前缀，
+            # 任何以 `Quests.txt` 开头的脏 path 都会被静默接受。
+            rest = it["path"].removeprefix("Quests.txt").lstrip("/")
             parts = rest.split("/")
             if len(parts) != 2:
                 continue
@@ -1216,17 +1233,20 @@ class RPGMakerAdapter(EngineAdapter):
     def apply(self, root: Path, items: list[dict], log) -> int:
         ddir = self._data_dir(root)
         # 同一句原文必须同一种译法（菜单选项与 402 分支头分开翻会错位）
+        # P0-28: canon 只做「src → dst」查表，strip 只用于判空，
+        # 绝不能把 strip 过的值写回 it["dst"]（下面注释说了不能 strip 译文，
+        # Fungus 的 'Go back\n' 剥掉会粘菜单项）。所以表里存原值。
         canon: dict[str, str] = {}
         for it in items:
-            d = (it.get("dst") or "").strip()
-            if not d:
+            d = it.get("dst") or ""
+            if not d.strip():
                 continue
             src = it["src"]
             if src not in canon or it.get("kind") == "string":
                 canon[src] = d
         for it in items:
-            d = (it.get("dst") or "").strip()
-            if d and it["src"] in canon:
+            d = it.get("dst") or ""
+            if d.strip() and it["src"] in canon:
                 it["dst"] = canon[it["src"]]
 
         bak = ddir.parent / "_bak_data"
@@ -1463,6 +1483,24 @@ class UnityAdapter(EngineAdapter):
         return items
 
     @staticmethod
+    def _decode_script(x) -> str:
+        """把 TextAsset 的 m_Script 统一成 str。
+
+        P0-29: 原来直接 `str(bytes)` 会得到 `"b'abc\\ndef'"` 这种字面量 ——
+        3 行压成 1 行，写回后 TextAsset 全毁。bytes 走 utf-8，失败退
+        utf-8/surrogateescape（不丢字节），str 原样返回。
+        """
+        if isinstance(x, str):
+            return x
+        if x is None:
+            return ""
+        b = bytes(x)
+        try:
+            return b.decode("utf-8")
+        except UnicodeDecodeError:
+            return b.decode("utf-8", "surrogateescape")
+
+    @staticmethod
     def _extract_text_asset(obj, raw: bytes, rel: str) -> list[dict]:
         """TextAsset 按行提取。只收像对话的行，跳过脚本/配置。"""
         try:
@@ -1483,6 +1521,10 @@ class UnityAdapter(EngineAdapter):
                     break
                 except Exception:
                     continue
+            if text is None:
+                # P0-29: 多编码都失败时用 helper 兜底（utf-8/surrogateescape），
+                # 不再整条丢弃
+                text = UnityAdapter._decode_script(script)
             if text is None:
                 return []
 
@@ -1516,11 +1558,17 @@ class UnityAdapter(EngineAdapter):
             return []
 
         out: list[dict] = []
+        # P0-30: id / 键里带上 path_id。同一资源文件里可能有两个同名
+        # TextAsset，只按 (file, name) 聚合会让 A 的译文写进 B。
+        try:
+            pid = obj.path_id
+        except Exception:
+            pid = 0
         for i, s in hits:
             out.append({
-                "id": f"{rel}::{name}::{i}", "src": s, "who": "",
+                "id": f"{rel}::{pid}::{name}::{i}", "src": s, "who": "",
                 "label": name, "file": rel, "kind": "ta",
-                "ta_name": name, "line": i,
+                "ta_name": name, "ta_path_id": pid, "line": i,
             })
         return out
 
@@ -1534,7 +1582,10 @@ class UnityAdapter(EngineAdapter):
 
         # 按 (文件, path_id) 聚合，每个对象内按偏移降序应用
         by_obj: dict[tuple[str, int], list[tuple[int, int, str, str]]] = {}
-        by_ta: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        # P0-30: TextAsset 的键必须带 path_id —— 同文件里两个同名 TextAsset
+        # 只按 (file, name) 聚合会串台。老数据没 ta_path_id 的退到 legacy 桶。
+        by_ta: dict[tuple[str, int, str], list[tuple[int, str]]] = {}
+        by_ta_legacy: dict[tuple[str, str], list[tuple[int, str]]] = {}
         for it in items:
             # 注意：不能对译文做 .strip()。Fungus 这类框架把「换行」也当
             # 排版信息（'Go back\n'），剥掉尾随换行会让菜单项粘连。
@@ -1544,16 +1595,22 @@ class UnityAdapter(EngineAdapter):
                 continue
             kind = it.get("kind")
             if kind == "ta":
-                by_ta.setdefault((it["file"], it["ta_name"]), []).append(
-                    (it["line"], dst))
+                pid = it.get("ta_path_id")
+                if pid is None:
+                    by_ta_legacy.setdefault((it["file"], it["ta_name"]), []).append(
+                        (it["line"], dst))
+                else:
+                    by_ta.setdefault((it["file"], int(pid), it["ta_name"]), []).append(
+                        (it["line"], dst))
             elif kind == "mb":
                 by_obj.setdefault((it["file"], it["mb_path_id"]), []).append(
                     (it["mb_offset"], it["mb_len"], it["src"], dst))
-        if not by_obj and not by_ta:
+        if not by_obj and not by_ta and not by_ta_legacy:
             log("  没有需要回填的条目")
             return 0
 
-        files = sorted({k[0] for k in by_obj} | {k[0] for k in by_ta})
+        files = sorted({k[0] for k in by_obj} | {k[0] for k in by_ta}
+                       | {k[0] for k in by_ta_legacy})
         total = 0
         for rel in files:
             p = root / rel
@@ -1589,10 +1646,14 @@ class UnityAdapter(EngineAdapter):
                         name = getattr(d, "m_Name", "") or ""
                     except Exception:
                         continue
-                    edits = by_ta.get((rel, name))
+                    # P0-30: 优先按 (file, path_id, name) 取，命中不到再退
+                    # legacy 桶（老 items 没 ta_path_id）
+                    edits = by_ta.get((rel, obj.path_id, name)) or \
+                        by_ta_legacy.get((rel, name))
                     if not edits:
                         continue
-                    lines = str(getattr(d, "m_Script", "")).split("\n")
+                    # P0-29: m_Script 可能是 bytes，必须先解码，不能 str()。
+                    lines = self._decode_script(getattr(d, "m_Script", "")).split("\n")
                     hit = 0
                     for ln, dst in edits:
                         if 0 <= ln < len(lines):
@@ -1789,17 +1850,21 @@ class VXAceAdapter(EngineAdapter):
             log(f"  已备份原始数据 → {bak.name}/（{len(list(bak.glob('*.rvdata2')))} 个）")
 
         # 同句同译（菜单选项与正文分开翻会不一致）
+        # P0-28: 同 Unity 侧 —— canon 只存原值，strip 仅用于判空，
+        # 不把剥了空白的译文回填给其它条目。
         canon: dict[str, str] = {}
         for it in items:
-            d = (it.get("dst") or "").strip()
-            if d:
+            d = it.get("dst") or ""
+            if d.strip():
                 canon.setdefault(it["src"], d)
 
         byfile: dict[str, dict] = {}
         for it in items:
             loc = it.get("loc")
-            dst = (it.get("dst") or "").strip() or canon.get(it["src"], "")
-            if not loc or not dst:
+            dst = (it.get("dst") or "")
+            if not dst.strip():
+                dst = canon.get(it["src"], "")
+            if not loc or not dst.strip():
                 continue
             byfile.setdefault(loc[1], {})[tuple(loc)] = dst
 
