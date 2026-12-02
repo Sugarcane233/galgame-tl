@@ -590,6 +590,18 @@ _NSFW_RX = re.compile(
     r"crotch|groin|erection|erect|penetrat\w*|climax)\b", re.I)
 
 
+def _unchanged(src: str, dst: str) -> bool:
+    """译文等于原文（没翻）？
+
+    不能直接 `dst == src`：我们拿到译文后会 `.strip()`，而原文常带尾随
+    空格（`'as instructed. '`），strip 后天然不相等，于是「原样抄一遍」
+    被当成有效译文落进缓存 —— 实测 Nano-control 里 300+ 句这么卡成英文。
+    """
+    if not dst:
+        return True
+    return dst.strip() == src.strip()
+
+
 def _seq_wrap(texts: list[str]) -> list[str]:
     """给每条待翻文本打上运输层序号 ⟦S0⟧⟦S1⟧…。"""
     return [f"⟦S{i}⟧{t}" for i, t in enumerate(texts)]
@@ -935,7 +947,7 @@ class Translator:
                                 if not g_:
                                     continue
                                 t2 = unmask_glossary(restore(g_, st_), gt_).strip()
-                                if t2:
+                                if t2 and not _unchanged(s_, t2):
                                     done_map[s_] = t2
                             remaining = [s_ for s_ in remaining if s_ not in done_map]
                             last_err = f"{alt} 接手"
@@ -977,14 +989,14 @@ class Translator:
                                 continue
                             st, gt = per_line[i]
                             text = unmask_glossary(restore(got, st), gt).strip()
-                            if text:
+                            if text and not _unchanged(src, text):
                                 done_map[src] = text
                     else:
                         for src, got, (st, gt) in zip(remaining[:k], outs, per_line[:k]):
                             if looks_like_refusal(got, src):
                                 continue
                             text = unmask_glossary(restore(got, st), gt).strip()
-                            if text:
+                            if text and not _unchanged(src, text):
                                 done_map[src] = text
                     remaining = [s_ for s_ in remaining if s_ not in done_map]
                 # 剩下的劈半再试（只一层，不递归）。劈开通常能绕开被掐的位置。
@@ -1013,7 +1025,10 @@ class Translator:
                         continue
                     st, gt = per_line[i]
                     text = unmask_glossary(restore(got, st), gt).strip()
-                    if not text:
+                    # 原样返回 = 模型没翻（只是把英文抄了一遍）。当成未翻译，
+                    # 送去下一道兜底 —— 否则它会以「英文」形态落进缓存，
+                    # 永远显示原文（实测 Nano-control 里 300 句这么卡住的）。
+                    if _unchanged(src, text):
                         next_remaining.append(src)
                         continue
                     done_map[src] = text
@@ -1024,7 +1039,7 @@ class Translator:
                         next_remaining.append(src)
                         continue
                     text = unmask_glossary(restore(got, st), gt).strip()
-                    if not text:
+                    if _unchanged(src, text):
                         next_remaining.append(src)
                         continue
                     done_map[src] = text
@@ -1091,15 +1106,30 @@ class Translator:
         """
         pairs = self._translate_nv(srcs, ctx)
         pairs = [(s, d) for s, d in pairs]
-        ok = [(s, d) for s, d in pairs if d]
+
+        # NVIDIA 也会 503 / 429 / 输出被截断（bolt-e4b 是 4B 小模型，长台词
+        # 一多就吐不完 JSON）。这批句子本来就已经被大模型拉黑，如果这里
+        # 不接兜底就永远停在英文 —— 实测 149 条脏句里 115 条这么丢的。
+        # 所以再往下递一层：谷歌（不过滤文学性描写）→ 最后再试一次主模型。
         bad = [s for s, d in pairs if not d]
+        if bad and self.gf_fallback:
+            # 谷歌不过滤文学性描写，是最后一道能翻露骨句子的路径
+            got = self._translate_gf(bad, ctx)
+            m = {s: d for s, d in got if d}
+            if m:
+                pairs = [(s, d or m.get(s, "")) for s, d in pairs]
+                bad = [s for s, d in pairs if not d]
+                self.log(f"  [谷歌] 接住 {len(m)}/{len(bad) + len(m)} 句 NVIDIA 没翻出来的")
+
+        ok = [(s, d) for s, d in pairs if d]
         with self._lock:
             for src, dst in ok:
                 self.cache[src] = dst
             self.stats["translated"] += len(ok)
             self.stats["deferred"] += len(bad)
         return BatchResult(pairs=pairs, deferred=bad,
-                           error="" if not bad else "NVIDIA 未返回", attempts=1)
+                           error="" if not bad else "NVIDIA 未返回",
+                           attempts=1)
 
     def _translate_nv(self, srcs: list[str], ctx: dict) -> list[tuple[str, str]]:
         """NVIDIA Nemotron 兜底。
@@ -1192,10 +1222,10 @@ class Translator:
             return [(s, "") for s in srcs]
 
         out: list[tuple[str, str]] = []
-        for s, got, (st, gt) in zip(srcs, outs, per_line):
+        for s, got, (st, gt) in zip(srcs, outs or [""] * len(srcs), per_line):
             text = unmask_glossary(restore(got or "", st), gt).strip()
             # 原样返回 = 没翻成（数字、符号之类），按失败处理交给下一层
-            if not text or text == s:
+            if _unchanged(s, text):
                 out.append((s, ""))
                 continue
             out.append((s, text))
@@ -1268,7 +1298,8 @@ class Translator:
             if looks_like_refusal(got, src):
                 continue
             text = unmask_glossary(restore(got, st), gt).strip()
-            if text:
+            # 原样返回 = 没翻成，交给下一道
+            if text and not _unchanged(src, text):
                 return text
         return ""
 
@@ -1339,7 +1370,7 @@ class Translator:
                     if not got or looks_like_refusal(got, src):
                         continue
                     text = unmask_glossary(restore(got, st), gt).strip()
-                    if text:
+                    if text and not _unchanged(src, text):
                         out[src] = text
             pending = [s for s in pending if s not in out]
             if len(pending) <= 1:
@@ -1386,22 +1417,22 @@ class Translator:
             return [(s_, "") for s_ in srcs]
         # 按序号归位；模型不配合时退回 zip 顺序对齐。
         dst_seq, n_tagged = _decode_seq(outs, len(srcs))
+        def _ok(src: str, got: str, st: dict, gt: dict) -> str:
+            if not got or looks_like_refusal(got, src):
+                return ""
+            text = unmask_glossary(restore(got, st), gt).strip()
+            # 原样返回 = 没翻成，留空交给下一道兜底
+            return "" if _unchanged(src, text) else text
+
         if n_tagged:
             out = []
             for i, got in enumerate(dst_seq):
-                if not got:
-                    out.append((srcs[i], ""))
-                    continue
                 st, gt = per_line[i]
-                out.append((srcs[i],
-                            unmask_glossary(restore(got, st), gt).strip()))
+                out.append((srcs[i], _ok(srcs[i], got, st, gt)))
             return out
         out = []
         for s_, got, (st, gt) in zip(srcs, outs, per_line):
-            if looks_like_refusal(got, s_):
-                out.append((s_, ""))
-                continue
-            out.append((s_, unmask_glossary(restore(got, st), gt).strip()))
+            out.append((s_, _ok(s_, got, st, gt)))
         return out
 
     @staticmethod
