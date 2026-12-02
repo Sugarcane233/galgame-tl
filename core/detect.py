@@ -112,12 +112,30 @@ def _smart_root(d: Path) -> Path:
     # 是用户把整个下载目录拖进来了）。
     if not _looks_like_root(d):
         try:
-            subs = [c for c in d.iterdir() if c.is_dir() and not c.name.startswith(".")]
+            subs = [c for c in d.iterdir() if c.is_dir() and not _is_noise_dir(c.name)]
         except OSError:
             subs = []
         if len(subs) == 1 and _looks_like_root(subs[0]):
             return subs[0]
     return d
+
+
+# 发行包里常见但不含游戏的伴随目录（macOS 的资源分叉、Windows 的可再发行组件、
+# 各家启动器的安装包）。下探找引擎根时必须忽略，否则「恰好一个子目录」永远
+# 不成立 —— 实测 Nano-control 的包里有 `Nano-control Plus v23/` 和
+# `__MACOSX/`，于是下探逻辑失效，两条拖法又落回两个不同目录。
+_NOISE_DIRS = frozenset({
+    "__macosx", ".git", ".svn", "__pycache__", "node_modules",
+    "_commonredist", "commonredist", "redist", "_redist",
+    "directx", "dotnet", "vcredist", "dxwebsetup",
+    "steam_api", "steamapi", "support", "_support",
+    "__installer", "installer",
+})
+
+
+def _is_noise_dir(name: str) -> bool:
+    n = name.lower().strip()
+    return n.startswith(".") or n in _NOISE_DIRS
 
 
 # ------------------------------------------------------------------ 单项探测
@@ -233,7 +251,19 @@ def _detect_vxace(root: Path, det: Detection) -> bool:
     if ini:
         det.evidence.append("Game.ini")
         try:
-            txt = ini.read_text(encoding="utf-8", errors="ignore")
+            # Game.ini 是 RPG Maker 用 ANSI 码页写的，日文环境下是 cp932。
+            # `utf-8 + errors="ignore"` 会把 `Title=` 后面的日文全吃掉，
+            # 只留一个空标题（审计 A5 P1-12 同类）。按顺序真解码，
+            # 最后才退到 utf-8/ignore 保证不抛。
+            txt = ""
+            for enc in ("utf-8", "cp932", "shift_jis"):
+                try:
+                    txt = ini.read_text(encoding=enc)
+                    break
+                except (UnicodeDecodeError, LookupError):
+                    continue
+            else:
+                txt = ini.read_text(encoding="utf-8", errors="ignore")
             for line in txt.splitlines():
                 if line.lower().startswith("library="):
                     lib = line.split("=", 1)[1].strip()

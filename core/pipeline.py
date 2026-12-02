@@ -14,6 +14,7 @@ GUI 和 CLI 共用这一份，避免两边逻辑漂移。
 from __future__ import annotations
 
 import json
+import os
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -26,40 +27,6 @@ from .llm import Backend, Translator
 
 STEPS = ["detect", "prepare", "extract", "glossary", "translate", "apply", "finalize"]
 
-_KANA_RE = None
-
-# 日文新字体 / 和制汉字 / 日文专用符号：这些字在简体中文里不会出现。
-# 只用假名判断不够 ——「回復薬」「図書館」「駅前」没有假名，但一眼是日文；
-# 「艾蕾娜」「回复药」是中文。靠字形差集才判得准。
-# 注意：这里只能放「简体中文绝对不会用」的字。像 残/当/画/简/铁/亚 这些
-# 简中常用字一个都不能放进去，否则中文译文会被误判成日文、反复重翻。
-_JA_ONLY = set(
-    "薬図駅読売変発実検験単戦対続経覚帰込働達様歳円気曜鉄"
-    "伝値軽県専圧広応悪仮価絵亜圏雑歩園齢竜滝桜浜渋渓沢辺増徳恵涙焼塩蔵臓児斎"
-    "剤済穏聴覧観訳証説豊賛転遅髪喫髭塁涙渉瀬瀬歩"
-    "々〆ヶヵ"
-)
-
-
-def _is_already_chinese(s: str) -> bool:
-    """判断一行是否已经是中文（用来实现「重复运行不重复翻」的幂等性）。
-
-    三条判据，按可靠性排序：
-      1. 有假名（平假名/片假名）-> 一定是日文
-      2. 有日文特有形声/新字体 -> 一定是日文
-      3. 有汉字、无假名、无日文特异字 -> 中文（含纯人名如「艾蕾娜」）
-    纯符号（「……」）当未翻译处理。
-    """
-    global _KANA_RE
-    import re as _re
-    if _KANA_RE is None:
-        _KANA_RE = _re.compile(r"[\u3040-\u30ff]")
-    if _KANA_RE.search(s):
-        return False
-    if any(c in _JA_ONLY for c in s):
-        return False
-    han = sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
-    return han >= 2
 
 
 @dataclass
@@ -75,8 +42,6 @@ class PipelineOptions:
     out_dir: str = ""
     # 只翻译、不改文件（预览模式）
     dry_run: bool = False
-    # 跳过已有译文（只补漏翻）
-    resume: bool = True
     # 自动生成术语表（用模型从台词里找专有名词，配合下面的 auto_glossary_save）
     auto_glossary: bool = False
     # 生成后写到哪。空 = 只用在本次翻译，不落盘
@@ -384,7 +349,25 @@ class Pipeline:
                 r.error = "用户中止（收尾阶段），结果可能不完整"
                 r.stopped = True
             else:
+                # 部分失败不能直接算成功（审计 A5 P1-7）。
+                #
+                # 旧实现只要没抛异常就 `r.ok = True`。而翻译阶段是「翻不出的
+                # 保留原文」—— 全模型被拒、NVIDIA 长期 503、谷歌也不通的时候
+                # 一条都没翻成功，仍然 `ok=True`，界面显示「完成」。用户看到
+                # 一句没变还以为工具坏了。
+                # 这里按「失败占比」判：一条没成功且确实有待翻的，判失败；
+                # 少量失败只报警告（保留原文是设计行为）。
+                n_items = len(self.items)
+                n_done = sum(1 for it in self.items if (it.get("dst") or "").strip())
                 r.ok = True
+                if n_items and "translate" in steps and n_done == 0:
+                    r.ok = False
+                    r.error = (f"一条都没翻译成功（{self.result.refused} 条被拒、"
+                               f"{self.result.nv_used} 条走 NVIDIA 也没成功）；"
+                               f"游戏数据未改动")
+                elif self.result.refused and n_items and self.result.refused > n_items * 0.5:
+                    r.error = (f"超过一半句子没能翻译（{self.result.refused}/{n_items}），"
+                               f"这些位置会显示原文")
         except Exception as e:
             r.error = f"{type(e).__name__}: {e}"
             self.log("[错误] " + r.error)
@@ -748,7 +731,13 @@ class Pipeline:
             },
             "items": self.items,
         }
-        p.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        # 原子写（审计 A5 P1-8）：这份 text.json 是用户唯一能拿出游戏之外
+        # 复核/二次分发的产物，进程在写一半时被杀（点取消、断电）会留下
+        # 截断的 json，下次既读不出来也不像坏掉了 —— 只是大小奇怪。
+        # 写临时文件再 os.replace，外面看到的永远是完整版本。
+        tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
         self.result.json_path = str(p)
         self.log(f"[保存] {p}")
 

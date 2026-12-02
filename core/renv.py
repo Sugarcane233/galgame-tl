@@ -66,24 +66,34 @@ def _arch() -> str:
     return {"amd64": "x86_64", "arm64": "aarch64"}.get(m, m)
 
 
-def _game_libdir(root: Path) -> Path:
+def _game_libdir(root: Path) -> Path | None:
     """游戏自带原生库的目录（Savior.sh 会把它加进 LD_LIBRARY_PATH）。
 
     注意必须按本机架构选：一个游戏包里常常同时带 linux-x86_64 和
     linux-i686，选错了放进去等于没放（Ren'Py 只加载匹配的那个）。
     """
     want = f"linux-{_arch()}"
-    exact = root / "lib" / want
+    lib = root / "lib"
+    exact = lib / want
     if exact.is_dir():
         return exact
-    cands = sorted((root / "lib").glob("linux-*")) if (root / "lib").is_dir() else []
+    cands = sorted(lib.glob("linux-*")) if lib.is_dir() else []
     # 兜底也必须校验架构：x86_64 机器上只有 lib/linux-i686 时选它会复制错架构
-    # 的 libGLU 并设为 LD_LIBRARY_PATH 前缀，补丁静默失效（注释自述的
-    # 「必须按本机架构选」不能破）。只认目录名含本机架构的。
+    # 的 libGLU 并设为 LD_LIBRARY_PATH 前缀，补丁静默失效。只认目录名含本机
+    # 架构的。
     for c in cands:
         if _arch() in c.name and any(c.glob("*.so*")):
             return c
-    return exact
+    # 什么都没有时**不能返回那个并不存在的路径**（审计 A5 P0-5）。
+    #
+    # 旧实现最后 `return exact`，而调用方 `ensure_libglu()` 紧接着
+    # `libdir.mkdir(parents=True, exist_ok=True)` —— 于是在游戏目录里凭空
+    # 造出一个空的 `lib/linux-x86_64/`。Ren'Py 启动时会读这个目录，看到
+    # 「原生库目录存在但是空的」，进而认为这是损坏的 Linux 发行包（实测
+    # 报 `Could not load library`）；而游戏本来根本没这个目录、跑得好好的。
+    #
+    # 返回 None 表示「没有可放东西的地方」，让调用方跳过补丁。
+    return None
 
 
 def is_windows_build(root: Path) -> bool:
@@ -108,6 +118,9 @@ def ensure_libglu(root: Path, copy: bool = True) -> tuple[bool, str]:
     if _has_glu():
         return True, "系统已有 libGLU"
     libdir = _game_libdir(root)
+    if libdir is None:
+        # 没有原生库目录 → 不该为补 libGLU 而造一个（见 _game_libdir 注释）
+        return False, "系统缺 libGLU.so.1，且这个游戏没有原生库目录可放（装 libglu1-mesa）"
     if glob.glob(str(libdir / "libGLU.so*")):
         return True, f"游戏目录已有 libGLU（{libdir}）"
     if not copy:
@@ -148,7 +161,8 @@ def prepare(root: Path, fix_libglu: bool = True, want_run: bool = True) -> Rende
     if not want_run:
         return env
     if note.startswith("已从"):
-        env.libdir = str(_game_libdir(root))
+        d = _game_libdir(root)
+        env.libdir = str(d) if d else ""
 
     # Ren'Py 7.x 不支持 wayland：有 X11 就走 X11
     if glob.glob("/tmp/.X11-unix/X*"):

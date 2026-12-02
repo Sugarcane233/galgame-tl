@@ -327,10 +327,18 @@ ANALYST_SYSTEM = (
 
 
 def _pick_samples(items: list[dict], limit: int = 40) -> list[str]:
-    """挑样本台词：覆盖尽量多的说话人，各取前几句。"""
+    """挑样本台词：覆盖尽量多的说话人，各取前几句。
+
+    **kind 过滤必须与 `collect_candidates()` 用同一套**（审计 A2 P2-7）。
+    旧实现这里硬筛 `kind == "dialogue"`，而 `collect_candidates()` 早就放宽成
+    黑名单了（就是因为 Unity 的 kind 是 `mb` / `ta`）。结果：Unity 游戏能
+    生成候选词，但 `by_who` 恒空 → `samples = []` → 拼给模型的 prompt 里
+    一句例句都没有，只有孤零零的词表，模型只能靠猜，术语确认质量大幅下降，
+    而且全程零提示。
+    """
     by_who: dict[str, list[str]] = {}
     for it in items:
-        if it.get("kind") != "dialogue":
+        if it.get("kind") in _NON_DIALOGUE_KINDS:
             continue
         src = (it.get("src") or "").strip()
         if len(src) < 4:
@@ -347,6 +355,19 @@ def _pick_samples(items: list[dict], limit: int = 40) -> list[str]:
                 out.append(by_who[who][i])
                 if len(out) >= limit:
                     return out
+    if out:
+        return out
+
+    # 一个说话人标签都没取到时，退回「所有非 prompt 类条目」（审计 A2 P2-7）。
+    # 有些引擎（尤其 Unity 的 mb）根本不带 who 字段，走上面的轮转会全空。
+    for it in items:
+        if it.get("kind") in _NON_DIALOGUE_KINDS:
+            continue
+        src = (it.get("src") or "").strip()
+        if len(src) >= 4:
+            out.append(src)
+            if len(out) >= limit:
+                break
     return out
 
 

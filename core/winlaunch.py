@@ -112,6 +112,27 @@ def _proton_dirs() -> list[Path]:
     return out
 
 
+def _steam_root_of(proton_exe: str | Path) -> str:
+    """从 `<steam>/steamapps/common/Proton X/proton` 反推 `<steam>`。
+
+    少一级会怎样（审计 A7 B5）：旧代码写的是 `.parent.parent.parent`，
+    得到的是 `<steam>/steamapps` 而不是 `<steam>`。`STEAM_COMPAT_CLIENT_INSTALL_PATH`
+    指错，Proton 找不到 steam 的 runtime，直接报
+    `steamruntime not found` 退出 —— 用户看到的是「双击没反应」。
+    层级是 proton → Proton X → common → steamapps → <steam>，**四层**。
+    """
+    p = Path(proton_exe).resolve()
+    # 保险：真数一下目录名，不靠固定层数硬猜
+    for anc in p.parents:
+        if anc.name == "steamapps":
+            return str(anc.parent)
+    # 结构不像标准 Steam 库（比如手动解压的 Proton）：退回四层
+    cur = p.parent
+    for _ in range(4):
+        cur = cur.parent
+    return str(cur)
+
+
 def _proton_version(d: Path) -> str:
     for f in ("version", "proton"):
         p = d / f
@@ -319,7 +340,7 @@ export STEAM_COMPAT_MOUNTS="$STEAM_ROOT"
 cd "$ROOT"
 exec "$PROTON" run "$EXE" "$@"
 """.format(proton=q(compat.path),
-           steam_root=q(compat.steam_root or Path(compat.path).parent.parent.parent))
+           steam_root=q(compat.steam_root or _steam_root_of(compat.path)))
     else:
         body = """
 WINE={wine}

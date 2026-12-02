@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import os
+import re
 import platform
 import shutil
 from dataclasses import dataclass, field
@@ -71,14 +72,44 @@ def is_windows_build(root: Path) -> bool:
 
 
 def read_version(root: Path) -> str:
-    """读游戏自带的 Ren'Py 版本号，读不到返回空串。"""
+    """读游戏自带的 Ren'Py 版本号，读不到返回空串。
+
+    两个文件都要看（审计 A5 P1-12 同族）：
+      - `renpy/vc_version.py` —— 只有 `vc_version = 1439`，**没有** version 行；
+      - `renpy/__init__.py`   —— 真版本在这里：`version_tuple = (7, 4, 4, vc_version)`。
+
+    旧实现只读前者且要求行以 `version` 开头，7.x 发行包一律返回空串，
+    后面的兼容性判断（要不要借 Linux 引擎）全部失效。
+    """
+    # 1) 先试 __init__.py 的 version_tuple（7.x / 8.x 都有）
+    p = root / "renpy" / "__init__.py"
+    try:
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"version_tuple\s*=\s*\(([^)]*)\)", txt)
+        if m:
+            parts = [x.strip() for x in m.group(1).split(",")]
+            nums = []
+            for x in parts:
+                if x.isdigit():
+                    nums.append(x)
+                else:
+                    # vc_version 这类变量名，跳过
+                    break
+            if nums:
+                return ".".join(nums)
+    except OSError:
+        pass
+
+    # 2) 再试 vc_version.py 里的 `version = '...'`（8.x SDK 有）
     p = root / "renpy" / "vc_version.py"
     try:
         for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
-            if line.startswith("version"):
+            if line.startswith("version") and "=" in line:
                 # version = '8.5.2.26010301'
-                return line.split("=", 1)[1].strip().strip("'\"")
+                val = line.split("=", 1)[1].strip().strip("'\"")
+                if val:
+                    return val
     except OSError:
         pass
     return ""

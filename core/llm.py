@@ -618,13 +618,59 @@ def restore(s: str, store: dict[str, str]) -> str:
 
 
 def mask_glossary(s: str, gloss: dict[str, str]) -> tuple[str, dict[str, str]]:
+    """把术语表里的词换成 ⟨Gn⟩ 占位符，避免模型把它翻成别的写法。
+
+    **必须用「先定位、再一次性拼接」而不是「逐个 replace」**（审计 A1 P2-1）。
+
+    逐个 `s.replace(src, key)` 有自撞缺陷：占位符本身含数字，
+    下一轮若有个短术语正好是这个数字，就会把**占位符内部**也替换掉。
+    实测 `{'艾蕾娜': 'B', '0': 'Y'}` 处理 `艾蕾娜0`：
+      第 1 轮 → `⟨G0⟩0`（艾蕾娜 → ⟨G0⟩，此时 0 还是原文的那个）
+      第 2 轮 → 替换 '0' 命中两处 → `⟨G⟨GY⟩⟩⟨GY⟩`
+    `unmask_glossary` 的 `_GL_RX` 只认 `⟨G(数字)[⟩…]`，里面的 `⟨GY⟩`
+    解不出来，整串漏进译文，游戏里显示成这样一坨。
+
+    改成：按「长术语优先、位置不重叠」在原文上标出所有命中区间，
+    最后按位置拼一次 —— 占位符是拼接产物，永远不会被再次搜索。
+    """
     gstore: dict[str, str] = {}
-    for src in sorted(gloss, key=len, reverse=True):
-        if src and src in s:
-            key = f"⟨G{len(gstore)}⟩"
-            gstore[key] = gloss[src]
-            s = s.replace(src, key)
-    return s, gstore
+    if not s or not gloss:
+        return s, gstore
+
+    n = len(s)
+    taken = [False] * n          # 该位置已被某个术语占用
+    hits: list[tuple[int, int, str]] = []   # (start, end, 译文)
+
+    # 长术语优先：`New Tokyo` 应该先于 `Tokyo` 命中
+    for src in sorted((k for k in gloss if k), key=len, reverse=True):
+        start = 0
+        while True:
+            i = s.find(src, start)
+            if i < 0:
+                break
+            j = i + len(src)
+            if not any(taken[i:j]):
+                for k in range(i, j):
+                    taken[k] = True
+                hits.append((i, j, gloss[src]))
+            start = i + 1
+
+    if not hits:
+        return s, gstore
+
+    hits.sort()
+    out: list[str] = []
+    pos = 0
+    for i, j, zh in hits:
+        if i > pos:
+            out.append(s[pos:i])
+        key = f"⟨G{len(gstore)}⟩"
+        gstore[key] = zh
+        out.append(key)
+        pos = j
+    if pos < n:
+        out.append(s[pos:])
+    return "".join(out), gstore
 
 
 def unmask_glossary(s: str, gstore: dict[str, str]) -> str:
@@ -919,7 +965,25 @@ def _extract_json_array(text: str) -> list[str]:
                 # 第四步：只取最外层引号对
                 parts = re.findall(r'"((?:[^"\\]|\\.)*)"', t, re.S)
                 if len(parts) >= 2:
-                    out = [json.loads('"' + pp + '"') if "\\" in pp else pp for pp in parts]
+                    # 逐条解转义，**单条失败不能连累整批**（审计 A1 P1-3）。
+                    #
+                    # 旧写法把 `json.loads('"' + pp + '"')` 放在 `except`
+                    # 分支里裸调：pp 里若有 `\\` 结尾的反斜杠或不成对的
+                    # 转义，这里会**再抛一次 JSONDecodeError**，而它已经
+                    # 在 except 里了 —— 异常直接穿透 `_extract_json_array`，
+                    # 调用方那条 `except Exception: continue` 把整批 20 句
+                    # 全丢掉，退回到最慢的逐句重试。
+                    # 现在单条解不出来就用原文片段（带反斜杠但没转义问题的
+                    # 情况仍按原样返回）。
+                    out = []
+                    for pp in parts:
+                        if "\\" in pp:
+                            try:
+                                out.append(json.loads('"' + pp + '"'))
+                            except Exception:
+                                out.append(pp)
+                        else:
+                            out.append(pp)
                     return out
         if attempt == 0:
             t = re.sub(r"[\x00-\x1f]", lambda mm: "\\u%04x" % ord(mm.group(0)), t)
@@ -1557,7 +1621,14 @@ class Translator:
                     if text:
                         out[src] = text
             pending = [s for s in pending if s not in out]
-            if len(pending) <= 1:
+            # 只剩 1 句**不能**提前 break（审计 A0-6）。
+            #
+            # 旧条件 `if len(pending) <= 1: break` 的意思是「剩一句不值得再
+            # 发一轮」，但下一轮 `size=1` 恰恰就是逐句重试 —— 这唯一一句
+            # 永远拿不到第二次机会，直接落 deferred。被拒概率 7% 的句子
+            # 全被判死在这里。
+            # 正确的终止条件只有两个：没剩下任何一句，或者已经试过逐句。
+            if not pending or size == 1:
                 break
         return [(s, out.get(s, "")) for s in srcs]
 
@@ -1655,8 +1726,17 @@ class Translator:
             s = it.get("src", "")
             if s in ctx_of:
                 continue
-            cb = items[pos - 1].get("src", "") if pos > 0 else ""
-            ca = items[pos + 1].get("src", "") if pos + 1 < len(items) else ""
+            # 上下文只在**同一个文件内**取（审计 A0-8）。
+            #
+            # 旧实现不看 `file`，直接拿 `items[pos ± 1]`。而 items 是按
+            # 文件连续排的，跨文件那一对就是「上一个文件的最后一句」和
+            # 「下一个文件的第一句」—— 两个毫不相干的场景。模型会拿
+            # 它们当语境，把代词、语气、人名往错的方向推。
+            f_cur = it.get("file", "")
+            pb = items[pos - 1] if pos > 0 else None
+            na = items[pos + 1] if pos + 1 < len(items) else None
+            cb = pb.get("src", "") if pb and pb.get("file", "") == f_cur else ""
+            ca = na.get("src", "") if na and na.get("file", "") == f_cur else ""
             ctx_of[s] = {
                 "label": f"{it.get('file','')}:{it.get('label','')}".strip(":"),
                 "before": cb[:80],

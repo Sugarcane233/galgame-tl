@@ -157,7 +157,18 @@ def cmd_windows(a):
     return 0
 
 
+# 不传 --glossary 时用仓库根的 glossary.json（存在才用）——GUI 默认加载的就是
+# 这份 109 条的表，CLI 原来默认空表，同一句台词两边翻出来的人名不一样。
+# 注意区分「默认值」和「显式传参」：只有显式传了 --glossary 才把
+# --auto-glossary 的结果写回该文件，否则自动生成会把游戏专属名词灌进仓库
+# 这份通用表。
+DEFAULT_GLOSSARY = HERE / "glossary.json"
+
+
 def cmd_run(a):
+    explicit_glossary = a.glossary is not None
+    if not explicit_glossary:
+        a.glossary = str(DEFAULT_GLOSSARY) if DEFAULT_GLOSSARY.exists() else ""
     wb = a.base_url.startswith("workbuddy:")
     backend = Backend(
         name=a.backend_name,
@@ -177,7 +188,8 @@ def cmd_run(a):
         out_dir=a.out_dir or "",
         dry_run=a.dry_run,
         auto_glossary=a.auto_glossary,
-        auto_glossary_save=a.glossary if a.auto_glossary and a.glossary else "",
+        # 只在用户显式给了 --glossary 时写回，见 DEFAULT_GLOSSARY 的注释
+        auto_glossary_save=a.glossary if (a.auto_glossary and explicit_glossary) else "",
         glossary_min_freq=a.glossary_min_freq,
         port_to_linux=getattr(a, "port_to_linux", False),
         engine_src=getattr(a, "engine_src", "") or "",
@@ -233,7 +245,12 @@ def main():
     p.add_argument("--model", default="deepseek-v4.1-flash")
     p.add_argument("--key", default="")
     p.add_argument("--backend-name", default="openai")
-    p.add_argument("--glossary")
+    # 默认指向仓库根的 glossary.json（存在才用）：GUI 默认就加载这份 109 条的
+    # 表，CLI 原来默认空表，同一句台词在两边翻出来的人名不一样。显式传
+    # --glossary 仍然优先；传空串可关掉。
+    p.add_argument("--glossary", default=None,
+                   help="术语表路径（不传则用仓库根的 glossary.json，存在才加载；"
+                        "传空串可关掉）")
     p.add_argument("--auto-glossary", action="store_true",
                    help="先用模型从台词里自动生成术语表再翻译"
                         "（配合 --glossary 指定路径则写回该文件）")

@@ -1,5 +1,45 @@
+# ── 虚拟环境与 Python 缓存 ─────────────────────────────
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+.ruff_cache/
+.pytest_cache/
+
+# ── 运行产物 ───────────────────────────────────────────
+# 默认落在 <引擎根>/../_galgame_tl/。游戏目录在仓库里（或调试时直接拖仓库
+# 自己）时就会出现在这儿，必须整目录忽略；缓存 / 提取结果 / 术语表 / 状态
+# 文件都在里面。
+_galgame_tl/
 out/
+
+# 引擎根就在仓库里时的散落产物（--out-dir . 之类）
+# 翻译缓存（裸 {原文: 译文}）
+*.cache.json
+# 提取结果
 *.text.json
+# batch_run.sh 写的状态
+*.status.txt
+# 自动生成的术语表（仓库根的 glossary.json 不匹配这条）
+*.glossary.json
+*.run.log
+
+# 损坏的术语表：core/glossary.load() 把坏文件改名成 *.broken 留证
+*.broken
+
+# ── 回填 / 解包留下的备份 ──────────────────────────────
+# VX Ace 的 Game.rgss3a.orig、Unity 的 *.orig
+*.orig
+# MV/MZ 的 www/_bak_data/、VX Ace 的 _bak_data/
+*_bak_data/
+_bak_data/
+*.bak
+
+# 兼容层前缀：winlaunch 把 Proton/Wine 的 prefix 放在 <游戏>/_galgame_tl/
+# 下面，但单独指定过位置时可能出现裸目录
+wineprefix/
+
+# ── 编辑器 / 系统 ──────────────────────────────────────
+.DS_Store
+*.swp
+*~

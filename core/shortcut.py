@@ -165,6 +165,19 @@ def _pick_launch(root: Path, det, prefer_compat: bool = False) -> Optional[Path]
         r"steam_api|linuxdeploy|\.so$)", re.I)
     cands = [p for p in _launch_candidates(root, det)
              if not bad.search(p.name)]
+
+    # Windows 二进制不能当 Linux 启动器（审计 A7 B4）。
+    #
+    # `_launch_candidates` 里含 `*.exe` / `.dll`，用在「探测线索」没问题，
+    # 但直接把 `.desktop` 的 Exec 指向 `Game.exe` 在 Linux 上起不来
+    # （除非系统装了 wine 的 binfmt 且用户配好了）。旧实现挑中 .exe 照样
+    # 返回，`create()` 里 `res.ok=True`，界面显示「快捷方式已创建」，
+    # 用户双击打不开还以为是自己环境的问题。
+    #
+    # 现在：`.exe` / `.dll` 一律不算候选；一个都剩不下就返回 None，
+    # 让 `create()` 给出「这是 Windows 包，请勾选兼容层启动」的明确错误。
+    _WIN = (".exe", ".dll", ".bat", ".cmd", ".msi")
+    cands = [p for p in cands if p.suffix.lower() not in _WIN]
     if not cands:
         return None
 
@@ -445,7 +458,19 @@ def create(root: Path, det=None, title: str = "",
 
     launch = _pick_launch(root, det, prefer_compat)
     if launch is None:
-        res.error = "没找到可执行的启动器"
+        # 区分「压根没有可执行文件」和「只有 Windows 的 exe」——后者是
+        # 最常见的情况，提示要直接告诉用户去勾哪个开关，而不是笼统的
+        # 「没找到可执行的启动器」（审计 A7 B4）。
+        from . import winlaunch
+        has_exe = winlaunch.pick_exe(root, det) is not None
+        if has_exe and not prefer_compat:
+            res.error = ("这是个 Windows 包（只有 .exe），Linux 上不能直接启动。"
+                         "请勾选「Windows 版通过兼容层运行」再生成快捷方式。")
+        elif has_exe and prefer_compat:
+            res.error = ("这是 Windows 包，需要兼容层，但本机没找到 Proton / Wine。"
+                         "装一个：sudo apt install wine")
+        else:
+            res.error = "没找到可执行的启动器（目录里既没有 Linux 可执行文件，也没有 .exe）"
         return res
 
     # 标题也从游戏根取（package.json 的 window.title 通常比目录名干净：

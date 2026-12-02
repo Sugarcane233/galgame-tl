@@ -296,8 +296,42 @@ def _download(url: str, dst: Path, log: Callable[[str], None]) -> bool:
 
 
 def _unzip(zip_path: Path, dest: Path) -> None:
+    """解压，并校验每个条目都能落地（审计 A7 B2）。
+
+    两个实测踩过的问题：
+      1. **tar 包伪装成 .zip**：TMP 字体包有一版下载回来是 7z/tar，
+         `extractall` 直接抛 `BadZipFile`，异常穿透到 `install()` 外层，
+         整个运行时安装中止 —— 但前面的 BepInEx 已经解到一半了。
+      2. **条目名带 `..` 或绝对路径**：`extractall` 在 py3.12 有基础防护，
+         但仍会留下半解压的目录，下次「已安装」判定通过、实际文件缺失。
+
+    这里：先验证 zip 完整性，再逐个 safely 解（拒绝路径穿越），最后
+    校验解出至少一个文件，否则抛异常让调用方看到明确原因。
+    """
     with zipfile.ZipFile(zip_path) as z:
-        z.extractall(dest)
+        bad = z.testzip()
+        if bad is not None:
+            raise RuntimeError(f"{zip_path.name} 损坏，第一个坏条目：{bad}")
+        dest = Path(dest).resolve()
+        n = 0
+        for info in z.infolist():
+            name = info.filename
+            if name.endswith("/"):
+                continue
+            # 拒绝路径穿越与绝对路径
+            target = (dest / name).resolve()
+            try:
+                target.relative_to(dest)
+            except ValueError:
+                continue
+            if info.file_size > 512 * 1024 * 1024:
+                raise RuntimeError(f"{zip_path.name} 里 {name} 超过 512MB，疑似异常包")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            n += 1
+        if n == 0:
+            raise RuntimeError(f"{zip_path.name} 解出 0 个文件，包结构不对")
 
 
 # ---------------------------------------------------------------- 安装
@@ -695,8 +729,13 @@ def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
         return {"ok": False, "error": "没装 BepInEx"}
     logf = Path(tempfile.gettempdir()) / "galgame-tl-verify.log"
     try:
-        subprocess.run(["timeout", "45", "./run_bepinex.sh", "-logFile", str(logf)],
-                       cwd=root, capture_output=True, timeout=60)
+        if logf.exists():
+            logf.unlink()          # 别把上一次的日志当这一次的证据
+    except OSError:
+        pass
+    try:
+        cp = subprocess.run(["timeout", "45", "./run_bepinex.sh", "-logFile", str(logf)],
+                            cwd=root, capture_output=True, timeout=60)
     except Exception as e:
         return {"ok": False, "error": str(e)}
     text = logf.read_text(encoding="utf-8", errors="replace") if logf.exists() else ""
@@ -706,10 +745,38 @@ def verify(root: Path, log: Callable[[str], None] = lambda s: None) -> dict:
         "corrupted": text.count("corrupted"),
         "translated": text.count("Setting text on"),
         "xunity_loaded": "Loaded XUnity.AutoTranslator into Unity" in text,
+        "rc": cp.returncode,
         "log": str(logf),
     }
     if out["layout_warnings"] or out["corrupted"]:
         out["ok"] = False
+
+    # 退出码要看（审计 A7 B3）。
+    #
+    # `timeout 45` 到点杀进程返回 124 —— 那是**正常**的（游戏一直在跑，
+    # 正是我们要的）。但其它非零码说明游戏自己退了：缺库、IL2CPP 与
+    # BepInEx 版本不匹配、显存不足、XUnity 配置写错……旧实现完全不看
+    # returncode，这类「根本起不到主菜单」的情况照样报 ok=True。
+    # 另外 0 也可疑：一次 45 秒的校验里游戏自己正常退出（不是被判超时），
+    # 说明它崩在启动早期。
+    rc = cp.returncode
+    if rc not in (124, -15):
+        tail = ""
+        for line in reversed(text.splitlines()):
+            ls = line.strip()
+            if ls and not ls.startswith(("Initialize engine", "GfxDevice")):
+                tail = ls[:160]
+                break
+        out["ok"] = False
+        out["error"] = (f"游戏自行退出（exit={rc}），不是被 timeout 杀掉；"
+                        f"{'日志末尾：' + tail if tail else '日志为空，可能根本没启动'}")
+    elif not out["xunity_loaded"]:
+        # 跑了 45 秒但 XUnity 没加载 = BepInEx 起来了、插件没加载，
+        # 词表自然也没生效。这种「看起来成功其实什么都没换」最坑。
+        out["ok"] = False
+        out["error"] = "BepInEx 启动了但 XUnity.AutoTranslator 没加载（检查 BepInEx/plugins 与日志里的报错）"
+
     log(f"校验：layout 警告 {out['layout_warnings']} / corrupted {out['corrupted']} "
-        f"/ 替换 {out['translated']} 处")
+        f"/ 替换 {out['translated']} 处 / exit={rc}"
+        + (f" / {out['error']}" if out.get("error") else ""))
     return out

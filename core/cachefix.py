@@ -59,14 +59,19 @@ def _ctrl_counts(s: str) -> tuple[dict[str, int], dict[str, int]]:
     return color, rhythm
 
 
-def _restore_speakers(src: str, dst: str) -> str:
+def _restore_speakers(src: str, dst: str) -> str | None:
     """把译文里被翻掉/丢掉的说话人前缀按原文补回来。
 
     一条台词里可能有多个说话人（`Her:...\n\nYou:...`），每一段都要修，
     不能只看开头。做法是逐段对齐：原文里第 k 个前缀，对应译文里第 k 段
     开头，剥掉译文那段已有的（英文或中文）前缀，再换成原文的。
 
-    前缀数量对不上时不猜，原样返回 —— 那种情况交给调用方判重翻。
+    前缀数量对不上时不猜。
+
+    返回 `None` 表示**救不回来**（审计 A1 P1-8）—— 调用方必须当「需重翻」
+    处理。旧实现这里 `return dst`，于是 `repair_one` 里 `fixed == dst` 成立
+    直接判 `clean`：原文带 3 个说话人前缀、译文丢了全部且段落数也对不上的
+    条目会被当成好译文永久留在缓存里，游戏里 3 个角色全显示无名。
     """
     want = [m.group(0).lstrip("\n") for m in _ALL_SPEAKER_RX.finditer(src or "")]
     if not want:
@@ -76,7 +81,7 @@ def _restore_speakers(src: str, dst: str) -> str:
         # 译文里前缀全被翻没了：按段落数均摊补回去。
         segs = _split_blocks(dst or "", len(want))
         if len(segs) != len(want):
-            return dst
+            return None           # 救不了，让调用方删掉重翻
         return "\n\n".join(w + b for w, b in zip(want, segs))
 
     # 前缀个数够：把每段开头的旧前缀换成原文前缀
@@ -152,6 +157,10 @@ def repair_one(src: str, dst: str, glossary: dict[str, str]
     # 全丢。这里能把前缀补回来就补，补不回来（原文前缀连字符都不知去哪了）
     # 就删掉重翻。
     fixed = _restore_speakers(src, fixed)
+    if fixed is None:
+        # 说话人前缀救不回来（原文有几个、译文里全丢且段落数也对不上）。
+        # 留着会让游戏查不到 Character 表里那个人，直接删掉重翻。
+        return None, "speaker_lost"
 
     if fixed == dst:
         return dst, "clean"

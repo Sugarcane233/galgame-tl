@@ -39,18 +39,40 @@ MAX_CHARS_PER_REQUEST = 3000
 MAX_LINES_PER_REQUEST = 20
 
 _PROXY_CACHE: str | None | bool = False   # False = 没探过
+# 探不到代理时的缓存过期时间（审计 A2 P1-7）。
+#
+# 旧实现把「没探到」也永久缓存（`_PROXY_CACHE = None`），之后
+# `if _PROXY_CACHE is not False: return ""` 每次都直接返回空。于是：
+# 进程启动时 FlClash 还没起来 → 探测失败 → **整个进程生命周期**里谷歌兜底
+# 都走直连 → 本机直连谷歌全超时 → 每轮 25s × 3 重试 × 2 端点全打水漂，
+# 用户看到的只是「谷歌兜底很慢而且总是失败」。
+_SOCKS_WARNED = [False]
+_PROXY_RETRY_AFTER = 60.0
+_PROXY_FAILED_AT: float = 0.0
 
 
 def detect_proxy() -> str:
     """找可用的 HTTP 代理。优先环境变量，其次探本机常见端口。"""
-    global _PROXY_CACHE
-    if _PROXY_CACHE is not False:
-        return _PROXY_CACHE or ""
+    global _PROXY_CACHE, _PROXY_FAILED_AT
+    if _PROXY_CACHE is not False and _PROXY_CACHE:
+        return _PROXY_CACHE
+    if _PROXY_CACHE is False or (time.time() - _PROXY_FAILED_AT) > _PROXY_RETRY_AFTER:
+        pass                      # 没探过 / 失败已过 TTL → 往下重探
+    else:
+        return ""                 # 刚失败过，别每次都撞 0.35s 超时
 
     for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
         v = os.environ.get(var, "").strip()
         if v:
             if v.startswith("socks"):
+                # urllib 的 ProxyHandler 只认 http(s) 代理，socks5:// 传进去
+                # 会直接抛。但要留个痕，否则用户看着 all_proxy 设了却查不出
+                # 为什么走直连（审计 A2 P1-7 附带）。
+                if _SOCKS_WARNED[0] is False:
+                    import sys as _sys
+                    print(f"[谷歌兜底] 忽略了 {var}={v}（urllib 不支持 socks 代理），"
+                          f"需要 http 代理端口", file=_sys.stderr)
+                    _SOCKS_WARNED[0] = True
                 continue
             _PROXY_CACHE = v
             return v
@@ -64,6 +86,7 @@ def detect_proxy() -> str:
         except OSError:
             continue
     _PROXY_CACHE = None
+    _PROXY_FAILED_AT = time.time()
     return ""
 
 
@@ -84,6 +107,11 @@ def _parse(raw: str, n: int) -> list[str]:
 
     # clients5 / dict-chrome-ex: ["译1", "译2", ...]
     if isinstance(d, list) and all(isinstance(x, str) for x in d):
+        # 全空数组不能算成功（审计 A2 P1-5）：谷歌遇到纯占位符/纯符号的句子
+        # 会回 `["", ""]`，旧逻辑 `if got: break` 认为拿到了，把空串当译文
+        # 落地，玩家看到空白对话框。
+        if not any(x.strip() for x in d):
+            return []
         return d
 
     # translate_a/single: [ [["译1","原1",...], ["译2",...]], ... ]
@@ -107,12 +135,13 @@ def _parse(raw: str, n: int) -> list[str]:
 
     # 单句对象形式 {"sentences": [{"trans": "..."}]}
     if isinstance(d, dict):
+        # 按句返回（审计 A2 P1-5）。旧实现 `return ["".join(out)]` 把 N 句
+        # 压成一条，调用方只填第 1 句、其余永久留空。
         out = []
         for s in d.get("sentences") or []:
             if isinstance(s, dict) and isinstance(s.get("trans"), str):
                 out.append(s["trans"])
-        if out:
-            return ["".join(out)]
+        return out
     return []
 
 
@@ -179,9 +208,27 @@ def translate(lines: list[str], src_lang: str = "en", dst_lang: str = "zh-CN",
                 log(f"  [谷歌] 第 {ci+1}/{len(chunks)} 片（{len(seg)} 句）没拿到译文")
             continue
 
-        for i, txt in enumerate(got[:len(seg)]):
-            out[a + i] = txt.strip()
-        if len(got) < len(seg) and log:
-            log(f"  [谷歌] 第 {ci+1}/{len(chunks)} 片只回 {len(got)}/{len(seg)} 条")
+        # 条数与内容都要核（审计 A2 P1-5）：
+        #   - 条数不足：只补前面缺的那部分会**错位**（第 3 句的译文落到第 2 句），
+        #     必须整片当失败重发，不能静默少写；
+        #   - 原样返回（`txt == seg[i]`）：谷歌对含占位符或纯符号的句子会把
+        #     原文吐回来，strip 后相等说明没翻，写进去等于把英文当成品；
+        #   - 空串：同上。
+        # 三种都算失败，留给下一片 / 上层重试。
+        if len(got) != len(seg):
+            if log:
+                log(f"  [谷歌] 第 {ci+1}/{len(chunks)} 片回 {len(got)}/{len(seg)} 条，"
+                    f"条数不符按失败处理（错位风险）")
+            continue
+
+        n_bad = 0
+        for i, txt in enumerate(got):
+            t = (txt or "").strip()
+            if not t or t == seg[i].strip():
+                n_bad += 1
+                continue
+            out[a + i] = t
+        if n_bad and log:
+            log(f"  [谷歌] 第 {ci+1}/{len(chunks)} 片有 {n_bad} 句原样返回/空，留空重试")
 
     return out

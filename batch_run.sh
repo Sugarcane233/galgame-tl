@@ -11,9 +11,38 @@
 # 改这三行就够了：
 TOOL="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 GAME="${1:?用法: $0 <游戏目录> [输出目录]}"
-OUT="${2:-$HOME/下载/_galgame_tl}"
 
-NAME="$(basename "$GAME")"
+# NAME / OUT 必须和 Pipeline 内部的口径一致（审计 P0-2 / P0-3）：
+#   * 缓存与产物名用的是 `Pipeline.engine_root().name`（引擎真正所在那一层），
+#     不是 `basename "$GAME"`。拖外层发行包时两者差一级（发行包常见
+#     `<游戏名>/<游戏名>/`），用 basename 就会去找一个永远不存在的术语表 /
+#     缓存 → 术语表永不加载、still_missing 恒 -1。
+#   * 默认产物目录是 `<引擎根>/../_galgame_tl/`（父目录已经叫 _galgame_tl 时
+#     直接用父目录），不是固定的 ~/下载/_galgame_tl。
+# 所以这里直接问工具本身，不自己猜目录层级。
+# NAME 里可能有空格（"Nano-control Plus v23"），用 TAB 当字段分隔，
+# 默认 IFS 会把名字切成两半。
+IFS=$'\t' read -r NAME OUT_DEFAULT <<EOF
+$(GTL_TOOL="$TOOL" "$TOOL/.venv/bin/python" - "$GAME" <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["GTL_TOOL"])
+try:
+    from core.detect import detect
+    from core.pipeline import Pipeline, PipelineOptions
+    p = Pipeline(PipelineOptions(target=sys.argv[1]))
+    p.det = detect(sys.argv[1])
+    print("{}\t{}".format(p.engine_root().name, p._out_dir()))
+except Exception:
+    # 识别失败也要能给出一个可用的名字/目录，别让脚本空着跑
+    g = Path(sys.argv[1]).resolve()
+    print("{}\t{}".format(g.name, g.parent / "_galgame_tl"))
+PY
+)
+EOF
+unset IFS
+OUT="${2:-$OUT_DEFAULT}"
+
 GLOSSARY="$OUT/$NAME.glossary.json"
 CACHE="$OUT/$NAME.cache.json"
 TEXT="$OUT/$NAME.text.json"
@@ -39,16 +68,23 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 # 0) 有别的 gtl 进程在跑就等着，别抢配额
 for _ in $(seq 1 120); do
-    pgrep -f "gtl run .*$(basename "$GAME")" >/dev/null || break
+    pgrep -f "gtl run .*$NAME" >/dev/null || break
     sleep 10
 done
 
-log "开始跑批: $NAME"
+log "开始跑批: $NAME（产物目录 $OUT）"
 START=$(date +%s)
 
 # 1) 全量跑（缓存命中的直接跳过，所以这一步只补没翻过的）
+#
+# 为什么每次都带 --auto-glossary（审计 P1-3）：
+# 命令行 `--glossary` 只负责「用已有术语表翻译」，不会自己生成。批量场景下
+# 第一轮没人手动点「自动生成术语表」，于是整场跑下来人名全靠模型自由发挥，
+# 后续再补术语表就得全量重翻（缓存里已经是错译名）。戴着 --auto-glossary
+# 跑，第一轮就把术语表建出来并写到 $GLOSSARY；已存在的条目不会被覆盖，
+# 后面每轮只是补空缺，代价很小。
 ARGS=("$GAME" --out-dir "$OUT" "${GTL_ARGS[@]}")
-[ -f "$GLOSSARY" ] && ARGS+=(--glossary "$GLOSSARY")
+ARGS+=(--glossary "$GLOSSARY" --auto-glossary)
 GTL_REEXEC=1 timeout 7200 .venv/bin/python gtl run "${ARGS[@]}" > "$RUNLOG" 2>&1
 RC=$?
 ELAPSED=$(( $(date +%s) - START ))
@@ -59,7 +95,10 @@ TOTAL=$(grab "唯一句子")
 PENDING=$(grab "待翻")
 TRANSLATED=$(grab "译出")
 DEFERRED=$(grab "未成功")
-NVUSED=$(grab "兜底")
+# 兜底计数必须带前缀：summary 里「NVIDIA Nemotron 兜底 N 句」后面还有
+# 「谷歌翻译兜底 M 句」，只 grab "兜底" 的 tail -1 取到的是后一句（审计 P2-2）。
+NVUSED=$(grab "NVIDIA Nemotron 兜底")
+GFUSED=$(grab "谷歌翻译兜底")
 APPLIED=$(grab "写入")
 
 # 3) 缓存里还剩多少没翻的（这是最准的口径）
@@ -79,8 +118,18 @@ PY
 )
 fi
 
+# 4) 状态按退出码区分（审计 P0-4）
+# `gtl run` 的 RC 是有意义的：0 才算真的跑完；124 是 timeout 7200 到点被杀；
+# 其他非 0（依赖缺失、模型全挂、识别失败）都是失败。无条件写 done 会让
+# cron 以为已完工，再也不会补跑。
+case "$RC" in
+    0)   STATE=done ;;
+    124) STATE=timeout ;;
+    *)   STATE=failed ;;
+esac
+
 {
-    echo "state=done"
+    echo "state=$STATE"
     echo "rc=$RC"
     echo "elapsed=$ELAPSED"
     echo "total=$TOTAL"
@@ -88,10 +137,11 @@ fi
     echo "translated=$TRANSLATED"
     echo "deferred=$DEFERRED"
     echo "nv_fallback_calls=$NVUSED"
+    echo "gf_fallback_calls=$GFUSED"
     echo "applied=$APPLIED"
     echo "still_missing=$MISSING"
     echo "finished_at=$(date '+%Y-%m-%d %H:%M:%S')"
 } > "$STATUS"
 
-log "完成 rc=$RC 耗时=${ELAPSED}s 译出=$TRANSLATED 未成功=$DEFERRED 仍缺=$MISSING"
+log "完成 state=$STATE rc=$RC 耗时=${ELAPSED}s 译出=$TRANSLATED 未成功=$DEFERRED 仍缺=$MISSING"
 log "状态已写入 $STATUS，完整日志 $RUNLOG"

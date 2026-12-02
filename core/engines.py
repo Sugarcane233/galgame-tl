@@ -1515,7 +1515,16 @@ class UnityAdapter(EngineAdapter):
             text = script
         else:
             text = None
-            for enc in ("utf-8", "utf-16-le", "shift_jis", "cp932", "euc-jp"):
+            # 编码顺序（审计 A5 P1-12）：
+            #   - utf-8 先试（绝大多数 Unity TextAsset 是 UTF-8）；
+            #   - utf-16-le 用来对付带 BOM 的 UTF-16（Unity 导出偶见）；
+            #   - **cp932 必须在 shift_jis 之前**：cp932 是 shift_jis 的超集
+            #     （多了 ①②、㈱、◯ 这些 NEC/IBM 扩展区），一个纯 cp932 文件
+            #     用 shift_jis 解会在扩展字符处直接失败。旧顺序反了，等于
+            #     cp932 那条分支永远走不到（shift_jis 先成功或先失败两种情况
+            #     都轮不到它），日文剧本里的特殊符号要么解错要么整篇丢弃。
+            #   - euc-jp 兜老日文游戏。
+            for enc in ("utf-8", "utf-16-le", "cp932", "shift_jis", "euc-jp"):
                 try:
                     text = bytes(script).decode(enc)
                     break

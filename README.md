@@ -1,6 +1,6 @@
 # galgame-tl
 
-**把 galgame 拖进去，自动识别引擎 → 提取文本 → AI 翻译 → 写回游戏。Linux 原生，不需要 Wine。**
+**把 galgame 拖进去，自动识别引擎 → 提取文本 → AI 翻译 → 写回游戏。翻译全程 Linux 原生，不经过 Wine；只有用 Windows 版游戏时才需要一个兼容层来启动。**
 
 支持 **Ren'Py**、**RPG Maker MV/MZ**、**RPG Maker VX Ace / VX / XP（RGSS）**、**Unity** 四类引擎。
 
@@ -41,15 +41,17 @@
 Linux 上一直缺一个能用的 galgame 汉化工具。Windows 上有 MTool，但它要 Wine、
 要会员、要联网校验，而且对 Ren'Py 的支持很一般。这个项目想解决三件事：
 
-1. **Linux 原生**——不经过 Wine，直接读写游戏文件。Ren'Py 的 `.rpa`、
+1. **翻译侧 Linux 原生**——不经过 Wine，直接读写游戏文件。Ren'Py 的 `.rpa`、
    RPG Maker 的 `.json` 和 `.rvdata2`、Unity 的 `.assets`，都能在 Linux 上直接处理。
+   （只有「玩」这一步例外：Windows 版游戏的启动走 Proton/Wine 兼容层，
+   见 [Windows 游戏](#windows-游戏)。）
 2. **真的能玩**——不是导出个文本给你自己看。翻完直接写回游戏，打开就是中文，
    字体、断行、标点全部处理过，不会满屏方框。
 3. **R18 内容不被拒**——这是这类工具最容易翻车的地方。R18 文本送进模型，
    回一句「抱歉，我无法协助处理这类内容」，这句话会真的写进游戏显示给玩家。
    本项目用六层机制处理，实测三万条台词零污染。
 
-代码量约 **6700 行**，Python 3.10+，GUI 用 PySide6。
+代码量约 **12900 行**（`wc -l core/*.py app.py gtl library_page.py ui_*.py` 实测 12923），Python 3.10+，GUI 用 PySide6。
 
 ---
 
@@ -178,7 +180,7 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 | **NVIDIA 兜底** | 默认开 |
 | **谷歌翻译兜底** | 默认开 |
 | **繁转简清洗** | 默认开 |
-| **Windows 版改造成 Linux 原生** | 拖入 Windows 包自动勾上 |
+| **Windows 版通过兼容层运行** | 拖入 Windows 包自动勾上；生成 `run-with-proton.sh` / `run-with-wine.sh` |
 | **只翻译不写回** | 预览模式，产出 JSON 不碰游戏文件 |
 
 左侧导航分三组：**任务**（项目 / 运行）、**其它**（游戏库 / 设置）。
@@ -217,7 +219,8 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 （否则「删缓存」等于「删游戏」）。这几条不是防用户，是防库文件被改坏或手滑。
 
 **缓存目录会在两处找**：`<游戏>/_galgame_tl/` 和 `<游戏>/../_galgame_tl/`。
-因为缓存落在哪取决于当初拖进去的是外层包目录还是内层引擎目录，两种都存在。
+新的写入口径是 `<引擎根>/../_galgame_tl/`（见[运行产物](#运行产物)），但历史上
+拖外层/拖内层两种都产生过缓存，老目录还会留在 `<游戏>/_galgame_tl/`。两处都找、
 删缓存时两处都删，否则会出现「删了但游戏里还是中文」。
 
 游戏库记录存在 `~/.local/share/galgame-tl/library.json`。**状态不缓存**：
@@ -564,6 +567,14 @@ mask_glossary("おはよう、ご主人様。", {"ご主人様": "主人"})
 ./gtl run <游戏> --auto-glossary --glossary-min-freq 2   # 短游戏放宽门槛
 ```
 
+**`--auto-glossary` 和「用已有术语表翻译」是两件事**：
+
+- `--glossary <路径>`（**使用**）：加载这份表，翻译时把人名换成占位符。
+  不传时 CLI 默认加载仓库根的 `glossary.json`（109 条通用表），传空串关掉。
+- `--auto-glossary`（**生成**）：先跑一遍模型挑名词。**只有显式传了
+  `--glossary` 才把结果写进那个文件**；没传就只在本次翻译里生效、不落盘
+  ——否则游戏专属名词会被灌进仓库那份通用表。
+
 **手工维护的表永远优先**：自动生成只补空缺，不会改掉你手填的译名。
 
 #### 四个踩过的坑
@@ -645,7 +656,9 @@ len(squeezed) <= 2      → 拟声（Hehe→he / Mmmm→m）
 
 #### 手动编辑
 
-界面里点「术语表」，每行一条：
+**界面文本框和磁盘文件是两种格式，别混着改。**
+
+界面上点「术语表」，编辑框里是 `k = v` 一行一条（等号两边空格随意）：
 
 ```
 ご主人様 = 主人
@@ -653,6 +666,22 @@ len(squeezed) <= 2      → 拟声（Hehe→he / Mmmm→m）
 ミサキ = 美咲
 聖剣 = 圣剑
 ```
+
+磁盘上的 `glossary.json` 是 JSON 对象（`core/glossary.save()` 用
+`ensure_ascii=False, indent=2, sort_keys=True` 原子写）：
+
+```json
+{
+  "ご主人様": "主人",
+  "エレナ": "艾蕾娜",
+  "ミサキ": "美咲",
+  "聖剣": "圣剑"
+}
+```
+
+从界面点保存时，`on_glossary` 会把文本框按 `k = v` 解析成 dict 再写 JSON；
+手工改文件就写后者，写前者会解析失败（`glossary.load` 会把损坏文件改名成
+`.broken` 保底，不会静默清空）。
 
 ### 上下文窗口
 
@@ -712,7 +741,7 @@ Fungus / 自研对话框把 `Her:` `You:` `None:` `Kaylee:` 直接拼在台词�
 
 5000 行里可能只有 1800 句唯一（重复的「……」占大头）。只翻唯一句，
 回填时全量还原，省 3 倍 token。缓存存在
-`_galgame_tl/<游戏名>.cache.json`，断了重跑接着来。
+`<引擎根>/../_galgame_tl/<引擎根名>.cache.json`，断了重跑接着来。
 
 ### 繁转简清洗（`core/simplify.py`）
 
@@ -1301,68 +1330,83 @@ grep "Partial translations generated" <日志>
 
 ## Windows 游戏
 
-同一个游戏，Windows 版和 Linux 版的差别只有 `lib/py3-<平台>/` 这一层，
-`game/` 里的脚本素材完全一样。所以**汉化跟平台无关**——把 Windows 包拖进来照样翻。
+**汉化跟平台无关**——`.rpa` / `.rgss3a` / `.json` / `.assets` 都是纯数据格式，
+Windows 包直接在 Linux 上解包、翻译、写回。这一步不需要 Wine。
 
-目录分层：
-
-```
-GameDir/
-├── renpy/                  ← 纯 Python，跨平台一样
-├── game/                   ← 脚本素材，跨平台一样
-├── lib/python3.12/         ← 标准库 .pyc，跨平台一样
-├── lib/py3-windows-x86_64/ ← 只有这里平台相关
-└── lib/py3-linux-x86_64/   ← 换成这套 → 原生跑
-```
-
-验证方法：`find renpy -name "*.so" -o -name "*.pyd" -o -name "*.dll"` 返回空。
-
-### Ren'Py：改造成 Linux 原生（推荐）
+需要兼容层的只有「玩」：Windows 版的可执行文件得在 Linux 上跑起来。
+**现在的默认做法是生成一个走兼容层（Proton / Wine）的启动脚本，不再尝试
+把游戏改造成 Linux 原生。**
 
 ```bash
-# 命令行：自动从本机其它 Ren'Py 游戏借引擎
-./gtl windows "/path/to/WindowsGame"
-./gtl windows "/path/to/WindowsGame" --engine-src "/path/to/LinuxGame"
+# 只看会做什么
+./gtl windows "/path/to/WindowsGame" --dry-run
 
-# 或者在 run 时顺手做
+# 生成启动脚本（探测 Proton → 退化 Wine）
+./gtl windows "/path/to/WindowsGame"
+
+# 顺手在汉化流程里做（`--port-to-linux` 就是「让它能在 Linux 上跑」）
 ./gtl run "/path/to/WindowsGame" --port-to-linux
 ```
 
-GUI 是「Windows 版改造成 Linux 原生跑」勾选框，拖入 Windows 包会自动勾上。
+产物是游戏根目录下的 `run-with-<kind>.sh`（`kind` 是 `proton` 或 `wine`），
+调好 `STEAM_COMPAT_*` / `WINEPREFIX` 并把工作目录设成游戏根，双击或
+`./run-with-proton.sh` 启动。GUI 上这个开关叫「Windows 版通过兼容层运行」，
+拖入 Windows 包会自动勾上。
 
-`core/winport.py` 会：
+### 为什么不换 Linux 引擎
 
-1. 读 `renpy/vc_version.py` 的 `version = '…'` 拿版本号
-2. 扫 `~/下载 ~/Downloads ~/游戏 ~/Games ~/.local/share ~/桌面 ~/Desktop`
-   找同版本或最接近的 Linux 引擎目录，排序键 `(same_major, -minor_dist)`
-3. 复制 `lib/py3-linux-*` 过来
-4. 生成启动脚本（自动找 `XAUTHORITY`、强制 X11）
+旧版这条路叫「Windows 版改造成 Linux 原生跑」（`core/winport.py`），只对
+Ren'Py 有意义，而且对**大多数真实发行包都不成立**：
 
-实测：一个只剩 `py3-windows-x86_64` 的 6.3G 包，补上 Linux 引擎后
-`Ren'Py 8.5.2.26010301 / Renderer: 'AMD Radeon RX 6700S'`，
-零报错、硬加速，**完全不经过 Wine**。
+- **Ren'Py 7.x 的引擎目录叫 `lib/linux-x86_64/`**，不是 `lib/py3-linux-*`。
+  代码按 `py3-linux-*` 找，7.x 包一个都匹配不上；8.x 包倒是有这个目录名，
+  但 `py3-linux-*` 是 Ren'Py SDK 里编译出来的，普通发行包只带 Windows 引擎，
+  本机得正好装着同版本的 Linux 版游戏才借得到——这是特例不是常态。
+- **RPG Maker MV/MZ 是 nw.js**（`Game.exe` + `nw.dll` + `www/`）。要原生跑
+  得另装 Linux 版 nw.js 且版本对齐，差一个小版本就白屏，等于没这条路。
+- **Unity 的 `UnityPlayer.dll` 是平台二进制**，没有「换个引擎目录」这回事。
 
-### RPG Maker MV/MZ：换 nw.js
+于是用户勾了开关，快捷方式指向一个跑不起来的启动器。兼容层没有这些问题：
+Proton / Wine 直接跑 `.exe`，对本机任何 Windows 包都成立。代价是多一层
+转译（帧率略低于原生），但至少能跑——这是默认选择它的原因。
+
+### 兼容层怎么挑
+
+`core/winlaunch.py` 按优先级找：
+
+1. 环境变量 `GALGAME_TL_COMPAT`（或 `--engine-src`）显式指定
+2. Steam 里装的 Proton（`~/.steam/steam/steamapps/common/Proton */proton`）
+     ——Proton 自带 DXVK / vkd3d，游戏兼容性最好
+3. 系统装的 `wine` / `wine64`
+4. flatpak 版 Steam（`com.valvesoftware.Steam`，走 `flatpak run --command=proton`）
+
+**`--engine-src` 的语义是「指定兼容层」**：`proton` / `wine`，或一个可执行
+文件的绝对路径（proton 目录、`proton`、`wine` 都行）。它**不再**表示
+「Linux 引擎目录」——那是 `--native` 那条旧路线的事。
 
 ```bash
-# 1. 下 nw.js 的 Linux 版（MV 用 0.29 左右，MZ 用 0.48+）
-#    https://nwjs.io/downloads/  ← nwjs-normal-linux-x64
-
-# 2. 直接用 nw 指到 www
-/path/to/nwjs/nw "/path/to/Game/www"
+# 环境变量方式（对所有调用生效，包括 GUI）
+export GALGAME_TL_COMPAT=wine
+export GALGAME_TL_COMPAT=~/.steam/steam/steamapps/common/Proton\ 9.0/proton
 ```
 
-### Unity：只能 Wine / Proton
+### `--native`：回到旧路线
 
-### Wine / Proton
+```bash
+./gtl windows "/path/to/WindowsGame" --native \
+                --engine-src "/path/to/LinuxGame"
+```
+
+只对 Ren'Py 有效；对其他引擎直接报「换引擎这条路不适用」。本机没有可借的
+`lib/py3-linux-*` 时成功率很低，留着是为了「手里正好有一个同版本 Linux 版」
+这种情形。默认不要加。
+
+### Wine / Proton 手工装
 
 ```bash
 # Ubuntu
 sudo dpkg --add-architecture i386
 sudo apt update && sudo apt install wine64 wine32
-
-# 跑（工作目录必须在游戏根目录）
-cd "/path/to/GameDir" && wine Game.exe
 ```
 
 三个坑：
@@ -1373,10 +1417,21 @@ cd "/path/to/GameDir" && wine Game.exe
 3. **存档位置**：Ren'Py 在
    `~/.wine/drive_c/users/<user>/AppData/Roaming/RenPy/`
 
+生成的启动脚本已经处理了第 1 条（`cd` 到游戏根）和 `XAUTHORITY` / X11。
+Proton 的调用不是直接跑 exe，而是
+
+```
+PROTON_PATH=<proton 目录> STEAM_COMPAT_DATA_PATH=<prefix> \
+STEAM_COMPAT_CLIENT_INSTALL_PATH=<假 steam 根> <proton>/proton run <game.exe>
+```
+
+`prefix` 落在游戏目录的 `_galgame_tl/wineprefix/`，不污染 `~/.wine`。
+
 ### 翻译侧完全不受影响
 
-Windows 包直接在 Linux 上解包翻译——`.rpa` / `.rgss3a` / `.json` 都是
-纯数据格式，跨平台一致。**翻译不需要 Wine**，只有游玩需要。
+Windows 包直接在 Linux 上解包翻译，**翻译不需要 Wine**，只有游玩需要。
+`renv.is_windows_build(root)` 会认出纯 Windows 包并跳过 libGLU / X11 那套
+修补（不往 Windows 包里塞 `.so`）。
 
 ---
 
@@ -1445,10 +1500,13 @@ unset WAYLAND_DISPLAY SDL_VIDEODRIVER
 ./gtl extract "/path/to/GameDir"        # 只提取，产出 JSON（可手改 dst）
 ./gtl apply   "/path/to/GameDir" x.json # 用 JSON 回填
 ./gtl run     "/path/to/GameDir"        # 全自动
-./gtl windows "/path/to/WinGame"        # Windows 版改造成 Linux 原生
+./gtl windows "/path/to/WinGame"        # 生成 Proton/Wine 兼容层启动脚本
 ```
 
 ### `run` 的全部参数
+
+参数取自 `./gtl run --help`（`gtl` 里 `cmd_run` 的 argparse 定义），
+顺序与 CLI 一致：
 
 ```bash
 ./gtl run TARGET \
@@ -1456,21 +1514,65 @@ unset WAYLAND_DISPLAY SDL_VIDEODRIVER
   --model deepseek-v4.1-flash \         # 默认
   --key "" \                            # 直连模式不需要
   --backend-name openai \
-  --glossary glossary.json \            # 术语表
-  --auto-glossary \                     # 自动生成术语表
-  --glossary-min-freq 3 \               # 候选门槛
+  --glossary glossary.json \            # 术语表；默认取仓库根的 glossary.json
+  --auto-glossary \                     # 生成术语表（配合 --glossary 写回该文件）
+  --glossary-min-freq 3 \               # 候选词至少出现几次（默认 3）
   --batch 20 \                          # 每批句数
   --retries 3 \                         # 防拒绝重试轮数
-  --timeout 180 \
+  --timeout 180 \                       # 单请求超时（秒）
   --concurrency 4 \                     # 并发
-  --out-dir "" \                        # 默认 ~/下载/_galgame_tl
+  --out-dir "" \                        # 产物目录；默认 <引擎根>/../_galgame_tl
   --dry-run \                           # 只翻译不写回
-  --port-to-linux \                     # Windows 版改造
-  --engine-src "" \                     # 指定引擎来源
+  --port-to-linux \                     # Windows 版：生成兼容层启动脚本
+  --engine-src "" \                     # 指定兼容层：proton / wine / 可执行文件路径
   --no-nv-fallback \                    # 关 NVIDIA 兜底
   --nv-model "" \                       # 换 nemotron 模型
   --no-gf-fallback \                    # 关谷歌兜底
-  --no-simplify                         # 关繁转简
+  --no-simplify \                       # 关繁转简
+  --no-shortcut \                       # 不建启动快捷方式（默认建）
+  --shortcut-desktop \                  # 同时往桌面放一份快捷方式
+  --shortcut-title "" \                 # 快捷方式显示名（默认取游戏标题）
+  --unity-runtime \                     # Unity 走运行时替换（变长必用，否则黑屏）
+  --unity-lang zh-CN \                  # 运行时替换的目标语言
+  --unity-from-lang en \                # 运行时替换的原文语言
+  --unity-verify                         # 装完启动一次自检（约 45 秒）
+```
+
+几个容易踩的：
+
+- **`--unity-runtime`**：Unity 资源里的对象长度被 dll 布局锁死，译文一变长就
+  被丢弃 → 游戏黑屏。这个开关改成装 BepInEx + XUnity 走运行时替换，资源
+  文件不动。Unity 游戏只要译文比原文长就必须加。
+- **`--shortcut-title`** 只改显示名；**`--no-shortcut`** 关掉整个快捷方式
+  （批量/服务器场景用）。
+- **`--no-gf-fallback`** / **`--no-nv-fallback`** 是关掉第二、第三道兜底，
+  默认都开。
+
+`gtl windows` 的参数是另一套（只有三个）：
+
+```bash
+./gtl windows TARGET \
+  --engine-src "" \   # 指定兼容层：proton / wine / 可执行文件路径
+  --native \          # 回到「换 Ren'Py Linux 引擎」的旧路线（仅 Ren'Py）
+  --dry-run            # 只看会做什么，不落盘
+```
+
+### 术语表：CLI 与 GUI 的默认值
+
+- **CLI**：`--glossary` 不传时，自动用仓库根的 `glossary.json`（存在才加载）。
+  想关掉就显式传 `--glossary ""`。这跟 GUI 一致——GUI 打开的也是这份文件，
+  按钮上显示 `编辑术语表 · N 条`。
+- **`--auto-glossary` 是「生成」不是「使用」**：它让模型从台词里挑专有名词
+  生成一份表，配合 `--glossary <路径>` 时把结果写回该文件（不传路径就只在
+  本次翻译里生效、不落盘）。它不负责「加载已有术语表」——那件事是
+  `--glossary` 干的。两者可以叠加：先加载手工表，再自动补空缺。
+
+```bash
+# 只用仓库根的 glossary.json 翻译
+./gtl run <游戏>
+
+# 生成一份新的游戏专属术语表并写回，之后每轮都复用它
+./gtl run <游戏> --glossary <产物目录>/<游戏名>.glossary.json --auto-glossary
 ```
 
 ### 批量收尾脚本
@@ -1488,6 +1590,22 @@ unset WAYLAND_DISPLAY SDL_VIDEODRIVER
 3. 跑一轮 `gtl run`（缓存命中直接跳过，所以随时能重跑）
 4. 统计并写状态文件 `<输出目录>/<游戏名>.status.txt`
 
+**`<游戏名>` 用的是引擎根的名字**（`Pipeline.engine_root().name`），不是传进来
+那层的 `basename`。发行包常见 `<游戏名>/<游戏名>/` 两层，拖外层时两者差一级；
+脚本内部直接调 `core.detect.detect()` + `engine_root()` 拿到真名，跟缓存文件
+名、`_galgame_tl/` 的位置保持同一口径。
+
+**默认输出目录也跟着引擎根走**：`<引擎根>/../_galgame_tl/`（父目录本身已经叫
+`_galgame_tl` 时直接用父目录，避免套两层）。例如
+
+```
+~/下载/Nano-control Plus v23 hotfixes/Nano-control Plus v23/   ← 引擎根
+~/下载/Nano-control Plus v23 hotfixes/_galgame_tl/             ← 默认产物目录
+~/下载/Nano-control Plus v23 hotfixes/_galgame_tl/Nano-control Plus v23.cache.json
+```
+
+第二个参数可以覆盖这个默认值。
+
 状态文件长这样：
 
 ```
@@ -1498,12 +1616,30 @@ total=19250
 translated=19250
 deferred=0
 nv_fallback_calls=0
+gf_fallback_calls=0
 applied=31449
 still_missing=0
 finished_at=2026-11-21 03:12:44
 ```
 
-`still_missing` 是最准的口径——直接从缓存和 items 里算，不依赖日志解析。
+**`state` 按退出码区分**，不是无条件写 `done`：
+
+| state | rc | 含义 |
+|---|---|---|
+| `done` | 0 | 正常跑完 |
+| `timeout` | 124 | `timeout 7200` 到点被杀，下次接着补 |
+| `failed` | 其他非 0 | 依赖缺失 / 模型全挂 / 识别失败，需要人看日志 |
+| `busy` | — | 有另一个实例持有锁，本次跳过（不算失败） |
+
+`rc` 原样记录，cron 只要看 `state=done` 就不再补跑。`still_missing` 是最准的
+口径——直接从缓存和 items 里算，不依赖日志解析。`nv_fallback_calls` /
+`gf_fallback_calls` 分别来自 summary 里的「NVIDIA Nemotron 兜底 N 句」和
+「谷歌翻译兜底 M 句」（两个字段都用带前缀的匹配，别只 grep「兜底」——
+那样取到的是谷歌那句）。
+
+脚本每次都给 `gtl run` 带上 `--auto-glossary --glossary <产物目录>/<游戏名>.glossary.json`：
+批量场景没人手点「自动生成术语表」，第一轮不生成的话人名全靠模型自由发挥，
+后面再补就得全量重翻。已存在的条目不会被覆盖，后面每轮只补空缺。
 
 挂 cron：
 
@@ -1524,7 +1660,19 @@ finished_at=2026-11-21 03:12:44
 ]}
 ```
 
-`kind` 取值：`dialogue` / `name` / `choice` / `ui`。
+`kind` 取值（`core/engines.py` 里各适配器实际赋的值）：
+`dialogue` / `string` / `choice` / `ta` / `mb` / `name`。
+
+| kind | 出处 | 含义 |
+|---|---|---|
+| `dialogue` | 全引擎 | 对话行 |
+| `string` | 全引擎 | 菜单 / 界面 / strings 表里的静态文本 |
+| `choice` | Ren'Py / MV-MZ | 选项（`menu` 的 prompt 与分支） |
+| `ta` | Unity | TextAsset 里的文本（Unity 适配器如此标记） |
+| `mb` | Unity | MonoBehaviour 裸字节里挖出来的文本 |
+| `name` | VX Ace | 数据库的 `@name` / `@nickname` 字段，单独回填 |
+
+回填要覆盖所有 kind（历史上只筛 `dialogue` 漏了 2984 个人物名 + 34 个选项）。
 
 **注意**：`.cache.json` 是裸的 `{原文: 译文}` 字典，**没有 `loc` 字段**。
 想拿缓存直接喂 `apply` 会「回填 0 条」——必须从 `.text.json` 读完整 items
@@ -1546,36 +1694,38 @@ ad.apply(Path(GAME), app, print)      # ← 必须是 Path 对象，传 str 会�
 
 ```
 galgame-tl/
-├── galgame-tl.sh          启动界面
-├── app.py                 GUI 主窗口（PySide6）
-├── library_page.py        游戏库页面：列表 / 扫描 / 快捷方式 / 删除
-├── ui_theme.py            浅色 Fluent 色板与 QSS
-├── ui_widgets.py          Card / StatCard / ProgressRing / Sidebar / 图标
-├── gtl                    命令行（236 行）
+├── galgame-tl.sh          启动界面（venv python 绝对路径 + cd 到仓库根）
+├── batch_run.sh           批量收尾模板（cron 用，状态写 status.txt）
+├── app.py                 GUI 主窗口（1481 行）
+├── library_page.py        游戏库页面：列表 / 扫描 / 快捷方式 / 删除（626 行）
+├── ui_theme.py            浅色 Fluent 色板与 QSS（716 行）
+├── ui_widgets.py          Card / StatCard / ProgressRing / Sidebar / 图标（355 行）
+├── gtl                    命令行（291 行）
 ├── core/
-│   ├── detect.py          引擎识别（395 行）
-│   ├── engines.py         四个引擎适配器（提取/回填/字体，1363 行）
-│   ├── llm.py             翻译后端 + 防拒绝 + 占位符 + 三道兜底接线（1022 行）
-│   ├── glossary.py        术语表自动生成（413 行）
-│   ├── pipeline.py        串流程，可中断、可分步（451 行）
-│   ├── wbgateway.py       探测 WorkBuddy 本地网关（旧路，需 token）
-│   ├── wbdirect.py        WorkBuddy 直连上游（免 token，推荐，263 行）
-│   ├── nvfallback.py      NVIDIA Nemotron 兜底（186 行）
-│   ├── gfallback.py       谷歌翻译兜底（180 行）
-│   ├── simplify.py        繁转简清洗（81 行）
-│   ├── shortcut.py        .desktop 启动快捷方式（图标优先用游戏原图）
-│   ├── library.py         游戏库：记录 / 探查 / 删除计划
-│   ├── unity_mb.py        Unity MonoBehaviour 裸字节扫描与回填
-│   ├── unity_runtime.py   Unity 运行时汉化（BepInEx + XUnity 词表）
-│   ├── cachefix.py        历史缓存清洗（占位符 / 说话人 / 控制码）
-│   ├── renv.py            Ren'Py 运行环境体检（libGLU / X11，183 行）
-│   ├── winport.py         Windows 版 → Linux 原生（394 行）
-│   └── vxace.py           VX Ace：RGSSAD 解包/重打包 + rvdata2 + 自解压（528 行）
+│   ├── detect.py          引擎识别（455 行）
+│   ├── engines.py         四个引擎适配器（提取/回填/字体，1911 行）
+│   ├── llm.py             翻译后端 + 防拒绝 + 占位符 + 三道兜底接线（1747 行）
+│   ├── glossary.py        术语表生成 / 加载 / 原子写（523 行）
+│   ├── pipeline.py        串流程，可中断、可分步（762 行）
+│   ├── wbgateway.py       探测 WorkBuddy 本地网关（旧路，需 token，86 行）
+│   ├── wbdirect.py        WorkBuddy 直连上游（免 token，推荐，274 行）
+│   ├── nvfallback.py      NVIDIA Nemotron 兜底（277 行）
+│   ├── gfallback.py       谷歌翻译兜底（187 行）
+│   ├── simplify.py        繁转简清洗（114 行）
+│   ├── shortcut.py        .desktop 启动快捷方式（562 行）
+│   ├── library.py         游戏库：记录 / 探查 / 删除计划（828 行）
+│   ├── unity_mb.py        Unity MonoBehaviour 裸字节扫描与回填（291 行）
+│   ├── unity_runtime.py   Unity 运行时汉化（BepInEx + XUnity 词表，715 行）
+│   ├── cachefix.py        历史缓存清洗（占位符 / 说话人 / 控制码，261 行）
+│   ├── renv.py            Ren'Py 运行环境体检（libGLU / X11，187 行）
+│   ├── winport.py         Windows 版 → Linux 引擎移植（旧路线，394 行）
+│   ├── winlaunch.py       兼容层探测与启动脚本生成（Proton / Wine，364 行）
+│   └── vxace.py           VX Ace：RGSSAD 解包/重打包 + rvdata2 + 自解压（587 行）
 ├── vendor/
 │   ├── unrpyc/            Ren'Py 反编译器
 │   ├── rvdata/            Ruby Marshal 读写（MIT，来自 rpgvxace-mcp）
 │   └── cabextract/        拆 LZX 安装包（随工具带，不需要另装）
-├── glossary.json          术语表
+├── glossary.json          默认术语表（CLI / GUI 都默认加载这份）
 ├── requirements.txt
 ├── icon.svg
 └── docs/ui.png
@@ -1595,18 +1745,36 @@ galgame-tl/
 | `library` | 游戏库记录 / 现场探查 / 删除计划与执行 | `load` / `add` / `probe` / `plan_delete` / `apply_delete` |
 | `unity_mb` | Unity MonoBehaviour 裸字节里扫文本、按偏移回填 | `scan(raw)` / `patch(raw, edits)` |
 | `renv` | 补 libGLU、找 XAUTHORITY、读 log.txt 诊断 | `prepare` / `diagnose` |
-| `winport` | 换 `lib/py3-linux-*`、生成启动脚本 | `port(root, engine_src)` |
+| `winport` | 旧路线：换 `lib/py3-linux-*`（仅 Ren'Py，需 `--native`） | `port(root, engine_src)` |
+| `winlaunch` | **默认路线**：探测 Proton / Wine，生成 `run-with-<kind>.sh` | `find_compat` / `pick_exe` / `write_launcher` |
 | `nvfallback` / `gfallback` | 第二/第三道兜底 | `chat(lines, ctx)` / `translate(lines)` |
 | `simplify` | zhconv 繁转简 | `clean_mapping` |
+| `wbdirect` / `wbgateway` | WorkBuddy 直连（免 token）/ 旧网关探测 | `Backend` 的 `workbuddy:` 分支 |
+| `unity_runtime` | BepInEx + XUnity 运行时替换、词表生成与自检 | `install(root)` / `verify(root)` |
+| `cachefix` | 历史缓存清洗（占位符 / 说话人前缀 / 控制码） | `clean(mapping)` |
 
 ### 运行产物
 
+默认目录是 **`<引擎根>/../_galgame_tl/`**，不是 `~/下载/_galgame_tl`。
+「引擎根」是引擎真正所在那一层（`Pipeline.engine_root()`），发行包外面多套
+一层时产物也跟着落在外面那层，跟拖内层还是拖外层无关。父目录本身已经叫
+`_galgame_tl` 时直接用父目录，不再套一层。要换位置就传 `--out-dir`。
+
+举例（拖的是外层包，引擎在内层）：
+
 ```
-~/下载/_galgame_tl/
-├── <游戏名>.text.json      完整提取结果（带 loc，可手改后 apply）
-├── <游戏名>.cache.json     翻译缓存（裸 {src: dst}，断了重跑接着来）
-└── <游戏名>.glossary.json  自动生成的术语表
+~/下载/Nano-control Plus v23 hotfixes/          ← 拖进来这层
+└── Nano-control Plus v23/                      ← 引擎根
+        data/  js/  Game.exe
+
+~/下载/Nano-control Plus v23 hotfixes/_galgame_tl/           ← 产物目录
+├── Nano-control Plus v23.text.json      完整提取结果（带 loc，可手改后 apply）
+├── Nano-control Plus v23.cache.json     翻译缓存（裸 {src: dst}，断了重跑接着来）
+├── Nano-control Plus v23.glossary.json  自动生成的术语表
+└── Nano-control Plus v23.status.txt     batch_run.sh 写的状态
 ```
+
+文件名一律用**引擎根的名字**，跟缓存 / 术语表 / status 三处保持同一口径。
 
 ---
 
@@ -1676,7 +1844,7 @@ galgame-tl/
 | WorkBuddy 网关连不上 | 那把 Bearer 是进程内随机的 | 改用「直连，免 token」 |
 | 游戏打开很卡 | 缺 libGLU，退回软件渲染 | 见[运行环境修复](#运行环境修复) |
 | 游戏打不开，`wayland not available` | Ren'Py 7.3.x 不支持 Wayland | 强制 X11，见[运行环境修复](#运行环境修复) |
-| Windows 游戏跑不起来 | 本机没 Wine | 翻译不需要 Wine；游玩见 [Wine](#wine--proton) |
+| Windows 游戏跑不起来 | 本机没有 Proton / Wine | 翻译不需要它们；游玩用 `./gtl windows` 生成启动脚本，见 [Windows 游戏](#windows-游戏) |
 
 ---
 
@@ -1742,10 +1910,12 @@ Ren'Py 的 tl 目录完全独立，删掉等于没动过。VX Ace 的 `Game.rgss
 - **重打包后进游戏验证**：中文正常显示
 - `System.rvdata2` 的 Marshal 往返**字节完全一致**（121582 → 121582）
 
-**Windows → Linux 原生移植**（真游戏）：只剩 `py3-windows-x86_64` 的 6.3G 包，
-补上 `lib/py3-linux-x86_64/` 和生成的 `.sh` 后
-`Ren'Py 8.5.2.26010301 / Renderer: 'AMD Radeon RX 6700S'`，
-零报错、硬加速，**完全不经过 Wine**。
+**Windows → Linux 引擎移植**（`--native` 旧路线，真游戏）：只剩
+`py3-windows-x86_64` 的 6.3G Ren'Py 8.5 包，补上 `lib/py3-linux-x86_64/` 和
+生成的 `.sh` 后 `Ren'Py 8.5.2.26010301 / Renderer: 'AMD Radeon RX 6700S'`，
+零报错、硬加速，**完全不经过 Wine**。这条要求本机正好有同版本的 Linux 引擎，
+所以不是默认路线；Ren'Py 7.x（目录叫 `lib/linux-x86_64/`）、MV/MZ（nw.js）、
+Unity（平台二进制）都不适用，默认走兼容层。
 
 **组件级验证**：
 
