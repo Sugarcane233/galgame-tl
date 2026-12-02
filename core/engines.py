@@ -848,6 +848,40 @@ class RenPyAdapter(EngineAdapter):
 
 
 # ============================================================ RPG Maker MV/MZ
+# MZ 里那些「不在标准数据结构里」的 UI 文本
+# --------------------------------------------
+# 标准 MV/MZ 提取只认 code 401/405 台词和 Actors/Items 的 name 字段，
+# 但用插件做的界面会另开文件：
+#   * MapHUD.json / BattleHUD.json（MOG / Galv 之类插件）——
+#     每个元素是 {"type":"Text","Value":"Exp:"}，真文本全在 Value 里
+#   * Quests.txt（Galv_QuestLog）—— 纯文本任务表，不是 JSON
+# 这些漏掉的表现就是「对话翻好了，界面还是英文」。实测 Nano-control
+# 有 MapHUD 的 181 条唯一 UI 文本 + Quests.txt 的 52 个任务全被漏掉。
+_UI_JSON = re.compile(r"(?:^|/)(?:Map)?(?:Battle)?HUD\.json$", re.I)
+
+# Quests.txt 的格式（Galv_QuestLog）：
+#   <quest 3:Get into the study.|1|0>
+#   Try to open the door.                          ← objectives，逗号分隔
+#   I'm in, I can use this place as |my base...    ← resolutions，逗号分隔，| 是换行
+#   The door to the study is stuck, I              ← 描述，直到 </quest>
+#   should try to open it so I can use
+#   it.
+#   </quest>
+_QUEST_OPEN = re.compile(r"^<quest\s+(\d+):(.+)>\s*$")
+
+
+def _ui_value_wants_translation(v: str) -> bool:
+    """MapHUD 的 Value 里哪些要翻。
+
+    纯变量（`${$gameVariables.value(41)}`）、纯数字、纯符号一律跳过；
+    去掉 `${...}` 后还剩两个以上字母才算真文本。
+    """
+    if not isinstance(v, str) or not v.strip():
+        return False
+    stripped = re.sub(r"\$\{[^}]*\}", "", v)
+    return bool(re.search(r"[A-Za-z]{2,}", stripped))
+
+
 class RPGMakerAdapter(EngineAdapter):
     name = "rpgmaker"
 
@@ -953,7 +987,18 @@ class RPGMakerAdapter(EngineAdapter):
                 data = json.loads(fp.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if fn.startswith(("Map", "Troop")) or fn in ("CommonEvents.json",) or fn.startswith("MapInfos"):
+            # HUD 文件必须先判：MapHUD.json 以 "Map" 开头，会被下面那个
+            # 事件分支截走（那边只找 401/405 指令，HUD 里一条都没有），
+            # 结果就是「对话翻了、任务面板和状态栏还是英文」。
+            if _UI_JSON.search(fn) and isinstance(data, list):
+                for i, o in enumerate(data):
+                    if not isinstance(o, dict):
+                        continue
+                    v = o.get("Value")
+                    if _ui_value_wants_translation(v):
+                        items.append({"path": f"{fn}/{i}/Value", "src": v,
+                                      "kind": "string", "file": fn, "who": ""})
+            elif fn.startswith(("Map", "Troop")) or fn in ("CommonEvents.json",) or fn.startswith("MapInfos"):
                 if isinstance(data, (dict, list)):
                     rec(data, fn)
             elif fn == "Terms.json":
@@ -1004,11 +1049,120 @@ class RPGMakerAdapter(EngineAdapter):
                                           "kind": "string", "file": fn, "who": ""})
                     rec3(terms, "")
 
+        # ---- Galv_QuestLog 的 Quests.txt（纯文本任务表）
+        qf = ddir / "Quests.txt"
+        if qf.is_file():
+            try:
+                n0 = len(items)
+                items.extend(self._extract_quests(qf))
+                if len(items) > n0:
+                    log(f"  Quests.txt 任务表 +{len(items) - n0} 条")
+            except Exception as e:
+                log(f"  ! Quests.txt 解析失败（已跳过）: {e}")
+
         for i, it in enumerate(items):
             it["id"] = f"{it['file']}::{it['path']}"
             it["label"] = it["file"].replace(".json", "")
         log(f"  抽取 {len(items)} 条（{len({i['src'] for i in items})} 唯一）")
         return items
+
+    @staticmethod
+    def _extract_quests(qf: Path) -> list[dict]:
+        """解析 Galv_QuestLog 的 Quests.txt。
+
+        这个文件不是 JSON，格式是：
+
+            <quest 3:Get into the study.|1|0>
+            Try to open the door.
+            I'm in, I can use this place as |my base to plan my next |move now.
+            The door to the study is stuck, I
+            should try to open it so I can use
+            it.
+            </quest>
+
+        头行 `<quest id:名字|难度|分类>` 里名字要翻；
+        最后两行是 objectives / resolutions（逗号分隔、`|` 当换行）；
+        其余是任务描述（多行，每行独立）。
+
+        `<` 开头的非 quest 行（`// 注释`）和空行跳过。定位用**行号**，
+        因为文件结构太松，按偏移改行是最稳的。
+        """
+        lines = qf.read_text(encoding="utf-8", errors="replace").split("\n")
+        out: list[dict] = []
+        inside = False
+        for i, raw in enumerate(lines):
+            line = raw.rstrip("\r")
+            if not line.strip():
+                continue
+            if line.lstrip().startswith("<"):
+                if "</quest>" in line:
+                    inside = False
+                    continue
+                m = _QUEST_OPEN.match(line.strip())
+                if m:
+                    inside = True
+                    name = m.group(2).split("|")[0].strip()
+                    if name and re.search(r"[A-Za-z]{2,}", name):
+                        out.append({"path": f"Quests.txt/{i}/name", "src": name,
+                                    "kind": "string", "file": "Quests.txt", "who": ""})
+                continue
+            if not inside:
+                continue                 # 标签外的说明文字不显示，不翻
+            if not re.search(r"[A-Za-z]{2,}", line):
+                continue
+            out.append({"path": f"Quests.txt/{i}/line", "src": line,
+                        "kind": "string", "file": "Quests.txt", "who": ""})
+        return out
+
+    def _apply_quests(self, ddir: Path, items: list[dict], log) -> int:
+        """把译文按行号写回 Quests.txt。
+
+        文件名固定走 `_bak_data/Quests.txt` 为基准（和 json 一样避免叠加）。
+        """
+        pairs: list[tuple[int, str, str]] = []
+        for it in items:
+            d = it.get("dst") or ""
+            if not d.strip() or d == it["src"]:
+                continue
+            rest = it["path"][len("Quests.txt"):].lstrip("/")
+            parts = rest.split("/")
+            if len(parts) != 2:
+                continue
+            try:
+                ln = int(parts[0])
+            except ValueError:
+                continue
+            pairs.append((ln, parts[1], d))
+        if not pairs:
+            return 0
+
+        bak = ddir.parent / "_bak_data"
+        src = bak / "Quests.txt" if (bak / "Quests.txt").is_file() else ddir / "Quests.txt"
+        lines = src.read_text(encoding="utf-8", errors="replace").split("\n")
+        n = 0
+        for ln, kind, dst in pairs:
+            if ln >= len(lines):
+                continue
+            if kind == "name":
+                raw_line = lines[ln]
+                m = _QUEST_OPEN.match(raw_line.strip())
+                if not m:
+                    continue
+                # 保留原行的缩进与结尾 `>`：直接替换「id:名字」之后、
+                # 第一个 `|` 之前的那段，别自己拼 `>`（会拼成 `>>`）。
+                body = raw_line.strip()
+                head_len = len(f"<quest {m.group(1)}:")
+                tail = body[head_len:]
+                suffix = tail[tail.find("|"):] if "|" in tail else ">"
+                indent = raw_line[:len(raw_line) - len(raw_line.lstrip())]
+                lines[ln] = f"{indent}<quest {m.group(1)}:{dst}{suffix}"
+            else:
+                trail = "\r" if lines[ln].endswith("\r") else ""
+                lines[ln] = dst + trail
+            n += 1
+        (ddir / "Quests.txt").write_text("\n".join(lines), encoding="utf-8")
+        log(f"  Quests.txt 回填 {n} 行")
+        return n
 
     @staticmethod
     def _set(obj, path: str, value):
@@ -1056,6 +1210,8 @@ class RPGMakerAdapter(EngineAdapter):
             if not dst.strip() or dst == it["src"]:
                 continue
             fn = it["file"]
+            if not fn.endswith(".json"):
+                continue      # Quests.txt 之类纯文本，走 _apply_quests
             rest = it["path"][len(fn):].lstrip("/")
             per_file.setdefault(fn, []).append((rest, dst))
         n = 0
@@ -1071,7 +1227,8 @@ class RPGMakerAdapter(EngineAdapter):
             fp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")),
                           encoding="utf-8")
         log(f"  回填 {n} 条 → {len(per_file)} 个文件")
-        return n
+        qn = self._apply_quests(ddir, items, log)
+        return n + qn
 
     def finalize(self, root: Path, log) -> None:
         # MV/MZ 走 nw.js；中文字体靠 CSS。给出提示即可
