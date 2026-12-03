@@ -771,7 +771,16 @@ _NSFW_RX = re.compile(
     r"オーガズム|乳首|ペニス|チンポ|ちんぽ|おちんちん|膣|まんこ|精液|射精|"
     r"中出し|フェラ|パイズリ|手コキ|オナニー|自慰|発情|勃起|"
     r"舐め(?:る|て|られ|ろ)|濡れ(?:る|て|た)|喘(?:ぎ|ぐ|いで)|"
-    r"感じちゃ|イかせ|イっちゃ|淫ら|淫魔|妊娠させ)", re.I)
+    r"感じちゃ|イかせ|イっちゃ|淫ら|淫魔|妊娠させ)"
+    # 西语（2026-12-03 实测 Lifeguard Holic：36610 唯一句里 258 句是纯西语
+    # 脏句，英文规则一条都不命中 → 全混进 cool 批 → 每批被审核连坐打回，
+    # 整条链路表现为「进度半天不动」）。按词形收，不收 `duro`/`caliente`
+    # 这类日常义过宽的词，避免把正常对话也送进 NVIDIA（慢 8 倍）。
+    r"|\b(?:pene|penes|vagina|vaginas|coño|coños|polla|pollas|culo|culos|"
+    r"tetas|teta|sexo|sexual|sexuales|follar|follando|follame|fóllame|"
+    r"correrse|corrida|corridas|orgasmo|orgasmos|desnuda|desnudo|desnudos|"
+    r"mamada|mamadas|penetrar|penetración|erección|clítoris|senos|nalgas|"
+    r"pechos|coger|cogiendo|mojada|gemir|gemidos|eyacular|eyacul\w*)\b", re.I)
 
 
 # NVIDIA 单条请求的字符预算：bolt-e4b 是 4B 小模型，超了就会把 JSON
@@ -1611,15 +1620,37 @@ class Translator:
         res, err = None, ""
         for _m in models:
             try:
+                # 首次失败 → 拆一半重试（A0-21）。
+                #
+                # 2026-12-03 实测（Lifeguard Holic，IL2CPP）：bolt-e4b 对
+                # 长批的输出经常既不是 JSON 数组也不是行号格式 —— 就是
+                # 「⟦S0⟧译文1 ⟦S1⟧译文2」挤成一行、或者后半截被 max_tokens
+                # 截断。整批 20 条一起废掉，然后下一批同样废掉，玩家看到
+                # 的就是进度条一动不动。
+                # 拆半后每批字符量减半，bolt 的输出能完整收住。
                 res = nv.chat(_seq_wrap(enc), ctx=ctx, model=_m, key=self.nv_key)
+                if not (res.ok and res.lines) and len(enc) > 1:
+                    half = len(enc) // 2
+                    head = nv.chat(_seq_wrap(enc[:half]), ctx=ctx, model=_m,
+                                   key=self.nv_key)
+                    tail = nv.chat(_seq_wrap(enc[half:]), ctx=ctx, model=_m,
+                                   key=self.nv_key)
+                    if head.ok and head.lines and tail.ok and tail.lines:
+                        res = nv.NVResult(True, list(head.lines) + list(tail.lines),
+                                          "", "")
+                    elif head.ok and head.lines:
+                        # 前半成功就先收着，后半留给谷歌
+                        self.log(f"  [NVIDIA] {_m} 拆半后只拿到前 {half} 条")
+                        res = nv.NVResult(True, list(head.lines) + [""] * (len(enc) - half),
+                                          "", "")
             except Exception as e:
                 err = str(e)[:100]
                 continue
-            if res.ok and res.lines:
+            if res.ok and res.lines and any(x for x in res.lines):
                 break
             err = res.error[:100]
             self.log(f"  [NVIDIA] {_m} 没拿到译文: {err}")
-        try_ok = res is not None and res.ok and res.lines
+        try_ok = res is not None and res.ok and res.lines and any(x for x in res.lines)
         if not try_ok:
             with self._lock:
                 self.stats["nv_failed"] += len(srcs)

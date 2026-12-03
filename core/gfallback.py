@@ -48,6 +48,27 @@ _PROXY_CACHE: str | None | bool = False   # False = 没探过
 # 用户看到的只是「谷歌兜底很慢而且总是失败」。
 _SOCKS_WARNED = [False]
 _PROXY_RETRY_AFTER = 60.0
+
+# 熔断（2026-12-03 实测：代理没开时每批要空等 2 端点 × 3 轮 × 25s = 150s）
+#
+# 场景：主人关着 FlClash 跑汉化，所有谷歌请求必然 `URLError: timed out`。
+# 脏句一批接一批地走谷歌，每批白等 150 秒 —— 日志里刷几十行 timeout，
+# 界面上进度条一动不动。旧实现完全没有熔断，只有「这一批失败就 next」。
+#
+# 策略：连续 N 次「全端点全轮次都失败且都是网络错」→ 打开熔断，之后
+# 直接返回空（上层把它们记 deferred，不再发请求）；过 TTL 自动半开重试一次。
+_GF_BREAKER = {
+    "fails": 0,          # 连续失败批数
+    "open_until": 0.0,   # 熔断到期时间
+    "ttl": 0.0,          # 本次熔断时长（每次重开翻倍）
+    "proxy": "",         # 上次熔断时的代理状态（用于「代理没变就别再试」）
+}
+# 有代理时连 3 次全失败才熔断（代理在但网络抖动一下，不必立刻放弃）。
+# 无代理时 1 次就熔断 —— 见 translate() 里的 need 计算。
+_GF_BREAKER_THRESHOLD = 3
+_GF_BREAKER_TTL = 180.0        # 熔断 3 分钟后有机会半开
+_PROBE_TIMEOUT = 6             # 无代理时的探测超时（秒）
+_GF_BREAKER_TTL_MAX = 1800.0   # 熔断退避上限 30 分钟
 _PROXY_FAILED_AT: float = 0.0
 
 
@@ -155,9 +176,38 @@ def translate(lines: list[str], src_lang: str = "en", dst_lang: str = "zh-CN",
     if not lines:
         return []
 
-    proxy = detect_proxy()
+    # 熔断：代理没开 / 谷歌整段不可达时，不要每批都白等 150 秒。
+    now = time.time()
+    proxy_now = detect_proxy()
+    if now < _GF_BREAKER["open_until"]:
+        left = int(_GF_BREAKER["open_until"] - now)
+        if log:
+            log(f"  [谷歌] 熔断中（{left}s 后自动重试）—— 连续 "
+                f"{_GF_BREAKER['fails']} 批全失败，通常是代理没开")
+        return [""] * len(lines)
+    # 代理状态没变就不要再探：一次探测实测 73 秒（2 个端点各 ~36s，
+    # DNS 解析不受 socket timeout 约束），按指数退避每小时还会撞好几次。
+    if (_GF_BREAKER["fails"] > 0
+            and _GF_BREAKER["proxy"] == proxy_now
+            and proxy_now == ""):
+        if log:
+            log("  [谷歌] 代理仍不可用，跳过（不再重复探测）")
+        return [""] * len(lines)
+
+    proxy = proxy_now
+    # 没代理不等于一定不通 —— 有些网络直连谷歌是通的。所以不能直接跳过，
+    # 但也不能按 25s × 3 轮 × 2 端点 = 150s 硬等：本机实测关掉代理时
+    # 每批白等 150 秒，脏句一批接一批，界面上进度条一动不动。
+    # 折中：无代理时按「探测」规格跑（短超时 + 单轮），3 次探测失败就熔断。
+    no_proxy_probe = not proxy
+    if no_proxy_probe:
+        timeout = min(timeout, _PROBE_TIMEOUT)
+        retries = 1
     opener = _opener(proxy)
     out: list[str] = [""] * len(lines)
+    # 本次调用里是否有「服务端有响应」（429/5xx/正常返回都算）。
+    # 全是网络层失败才计入熔断计数 —— 单句被拒不该把整条路判死。
+    saw_any_response = False
 
     # 按字符数和条数切片，避免 URL 过长
     chunks: list[tuple[int, int]] = []
@@ -199,10 +249,12 @@ def translate(lines: list[str], src_lang: str = "en", dst_lang: str = "zh-CN",
                         if log:
                             log(f"  [谷歌] 响应不是合法 UTF-8（{len(blob)} 字节），按 replace 解码")
                         raw = blob.decode("utf-8", "replace")
+                    saw_any_response = True
                     got = _parse(raw, len(seg), log)
                     if got:
                         break
                 except urllib.error.HTTPError as e:
+                    saw_any_response = True
                     if e.code == 429:
                         # 审计 A2 P2-9：旧实现连限流都不留痕，最后只看到
                         # 「没拿到译文」。每次尝试都记一行，能一眼看出是哪
@@ -250,5 +302,32 @@ def translate(lines: list[str], src_lang: str = "en", dst_lang: str = "zh-CN",
             out[a + i] = t
         if n_bad and log:
             log(f"  [谷歌] 第 {ci+1}/{len(chunks)} 片有 {n_bad} 句原样返回/空，留空重试")
+
+    # 熔断计数（按整次调用算，不是按片）：
+    #   - 一条译文都没拿到 **且** 上游一次响应都没有 → 网络层不可达，计 1 次；
+    #   - 拿到过任何响应 → 路是通的，清零。
+    if any(x for x in out):
+        _GF_BREAKER["fails"] = 0
+        _GF_BREAKER["open_until"] = 0.0
+        _GF_BREAKER["ttl"] = 0.0
+        _GF_BREAKER["proxy"] = ""
+    elif not saw_any_response:
+        _GF_BREAKER["fails"] += 1
+        # 无代理时一次就熔断：这一趟实测要 73 秒（DNS 解析不受 socket
+        # timeout 约束，2 个端点各 ~36s），等到第 3 次就是 220 秒白等。
+        need = 1 if no_proxy_probe else _GF_BREAKER_THRESHOLD
+        if _GF_BREAKER["fails"] >= need:
+            # 指数退避：180s → 360 → 720 → 上限 1800。旧实现固定 180s，
+            # 一小时的活里会重探 20 次、白等 20+ 分钟。
+            ttl = _GF_BREAKER["ttl"] * 2 if _GF_BREAKER["ttl"] else _GF_BREAKER_TTL
+            _GF_BREAKER["ttl"] = min(ttl, _GF_BREAKER_TTL_MAX)
+            _GF_BREAKER["open_until"] = time.time() + _GF_BREAKER["ttl"]
+            _GF_BREAKER["proxy"] = proxy_now
+            if log:
+                log(f"  [谷歌] 连续 {_GF_BREAKER['fails']} 次网络不可达，"
+                    f"熔断 {int(_GF_BREAKER_TTL)}s。"
+                    f"这批句子先保留原文；检查代理（127.0.0.1:7890）后会自动恢复")
+    else:
+        _GF_BREAKER["fails"] = 0
 
     return out

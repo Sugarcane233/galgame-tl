@@ -30,6 +30,7 @@ NVIDIA NIM 上的 Nemotron 系列是国外训练的，对虚构作品的露骨�
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import threading
@@ -274,25 +275,79 @@ def chat(lines: list[str], ctx: dict | None = None, model: str = DEFAULT_MODEL,
     return NVResult(True, outs, "", finish)
 
 
+# 行号前缀：模型抄回来的 `⟦S0⟧`。`_PH_CLOSE` 里的形近字也要认
+# （模型常把 ⟧ 抄成 ◧/◙/◈）。
+_SEQ_LINE_RX = re.compile(
+    r"^\s*⟦S(\d+)[⟧◧◨◩◪◫◈◊◉◙◗◖◚◛◜◝◞◟┦┋▣▤▥▦▧▨▩]\s*(.*)$", re.S)
+
+
+def _parse_seq_lines(text: str) -> list[str] | None:
+    """解析「每行 ⟦Sn⟧译文」的纯文本格式。
+
+    实测 bolt-e4b 有相当高的比例**不吐 JSON 数组**，而是照着 SYSTEM 第 2 条
+    「每行开头的 ⟦S0⟧ 原样带回该行译文最前面」直接输出：
+
+        ⟦S0⟧键盘和鼠标
+        ⟦S1⟧年-月-日 时:分:秒
+
+    旧 `_parse_array` 只认 `[`，于是这种**内容完全正确**的响应被判成
+    「解析失败」整批丢弃 —— 日志里就是
+    `[NVIDIA] nvidia/nemotron-3.5-bolt-e4b 没拿到译文: 解析失败: '⟦S0⟧键盘和鼠标'`。
+    玩家端的表现是「进度一直不动」：脏句全走 NVIDIA、NVIDIA 又全被判失败、
+    再掉谷歌、谷歌又不通。
+
+    这里按序号归位：不论模型有没有按顺序输出，都能还原成正确的列表。
+    返回 None 表示这段文本里一条行号都没有（不是这个格式）。
+    """
+    got: dict[int, str] = {}
+    cur = None
+    buf: list[str] = []
+    for line in text.split("\n"):
+        m = _SEQ_LINE_RX.match(line)
+        if m:
+            if cur is not None:
+                got[cur] = "\n".join(buf).strip()
+            cur = int(m.group(1))
+            buf = [m.group(2)]
+        elif cur is not None:
+            # 译文里的软换行：续到当前条
+            buf.append(line)
+    if cur is not None:
+        got[cur] = "\n".join(buf).strip()
+
+    if not got:
+        return None
+    # 序号不连续也照样填（缺的位置留空串，让上层按 src 对应）
+    n = max(got) + 1
+    return [got.get(i, "") for i in range(n)]
+
+
 def _parse_array(text: str) -> list[str] | None:
-    """从输出里抠 JSON 数组，容忍 ```json 围栏和前后废话。"""
+    """从输出里抠 JSON 数组，容忍 ```json 围栏、前后废话、纯文本行号格式。"""
     t = text.strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[-1]
-        t = t.rsplit("```", 1)[0]
+        t = t.rsplit("```", 1)[0].strip()
     i = t.find("[")
     if i < 0:
-        return None
+        # 没有 `[` → 试纯文本行号格式（bolt 最常见的那种输出）
+        return _parse_seq_lines(t)
     # 用 raw_decode 从第一个 `[` 开始解析，让 JSON 解码器自己配对括号：
     # 旧写法 rfind("]") 会撞上译文里内嵌的半角 `]`（台词如 "He's the [best] one"）
     # 而错误截断，导致 json.loads 失败、整批兜底白跑。
     try:
         arr, _ = json.JSONDecoder().raw_decode(t[i:])
     except Exception:
-        return None
+        return _parse_seq_lines(t)     # 截断的数组也试一下行号格式
     if not isinstance(arr, list):
-        return None
-    return [_flatten(x) for x in arr]
+        return _parse_seq_lines(t)
+    out = [_flatten(x) for x in arr]
+    if not any(x.strip() for x in out):
+        # 解出来是 `["", ""]` 这种：模型把内容吐到数组外面去了
+        alt = _parse_seq_lines(t)
+        if alt and any(x.strip() for x in alt):
+            return alt
+    return out
 
 
 def _flatten(x) -> str:
