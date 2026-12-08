@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -357,6 +358,69 @@ def chat(acc: Account, model: str, messages: list[dict],
 # 是 CLI 渠道的 roster，id 才是 chat 接口真正认的那些（hy4free/hy4std/…）。
 # 取并集，CLI 那份排前面。
 MODEL_PATHS = ("/v2/enterprises/personal/models", "/v3/config")
+
+
+def _mult_from_doc(doc: object) -> dict[str, float]:
+    """从模型目录里抽「积分倍率」：{模型 id: 倍率}。
+
+    上游在 models[].credits 里写 `x0.11 credits` / `x0.17` 这样的字符串。
+    这是**计费倍率**，直接决定同样的活儿烧多少钱：
+        glm-5.3-flash        x0.08
+        deepseek-v4.1-flash  x0.11   ← 当前主模型
+        deepseek-v4-flash    x0.17   ← 贵 55%
+        deepseek-v4-pro      x0.51
+        kimi-k3-1            x1.62   ← 贵 14.7 倍
+
+    拿去排序降级链比自己拍脑袋强：原来「同代优先」把 v4-flash 排在
+    glm-5.3-flash 前面，主模型一耗尽就掉进又贵又慢那个。
+
+    结构不认识 / 没这个字段时返回空 dict，调用方不能假设它有值。
+    """
+    if not isinstance(doc, dict):
+        return {}
+    models = doc.get("models")
+    if not isinstance(models, list):
+        return {}
+    out: dict[str, float] = {}
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        raw = m.get("credits")
+        if raw is None:
+            continue
+        hit = re.search(r"(\d+(?:\.\d+)?)", str(raw))
+        if hit:
+            try:
+                out[mid] = float(hit.group(1))
+            except ValueError:
+                continue
+    return out
+
+
+def list_model_info(acc: Account, timeout: int = 30) -> dict[str, float]:
+    """读模型倍率表。失败返回空 dict（倍率只用于排序和日志，拿不到照跑）。"""
+    for path in MODEL_PATHS:
+        try:
+            req = urllib.request.Request(acc.base + path, headers={
+                "Authorization": "Bearer " + acc.access_token,
+                "User-Agent": "WorkBuddy/" + CLIENT_VERSION,
+                "Accept": "application/json",
+                "X-Domain": acc.host,
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = _decode_json(r.read(), f"模型倍率 {path}")
+        except Exception as e:
+            log.debug("[wb] 读倍率失败 %s: %s", path, str(e)[:80])
+            continue
+        inner = data.get("data") if isinstance(data, dict) else None
+        doc = inner if isinstance(inner, dict) else data
+        got = _mult_from_doc(doc)
+        if got:
+            return got
+    return {}
 
 
 def _models_from_doc(doc: object) -> list[str]:

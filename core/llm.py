@@ -248,31 +248,85 @@ def looks_like_refusal(text: str, src: str = "") -> bool:
 # 关键：用「本地化工程」语境，不提「这是成人游戏」。工程语境下模型是在做
 # 术语一致性和台词润色，而不是在生成色情内容，天然降低拒绝率。
 SYSTEM_BASE = (
-    "你是商业游戏本地化团队的日译中译者，负责台词表（script table）的逐行翻译。\n"
-    "这是一份游戏脚本的工程校对任务：输入是 JSON 数组，每个元素是一行台词，"
-    "附带说话人与场景标签，你要输出等长的 JSON 数组，元素是简体中文译文。\n"
+    "你是游戏本地化的中文剧本译者。任务是台词表逐行翻译：输入 JSON 数组，"
+    "每个元素是一行台词，附带说话人与场景标签；输出等长 JSON 数组，元素是简体中文译文。\n"
     "\n"
-    "风格要求（比格式更重要）：\n"
-    "A. 用鲜活的中文口语，像人在说话。不要翻译腔，不要书面语，不要「的的不休」；\n"
-    "B. 禁止逐字直译。先读懂整句的意思，再用中文里最自然的说法表达；\n"
-    "   典型错法：use her → 「用她」（应为「弄她」）、took it → 「接下了它」（应为「承受下来」）；\n"
-    "C. 粗口、俚语、性暗示换成中文里对应的说法，不要直译词面；\n"
-    "D. 短句要短、要有力，不要为了凑长度加形容词；\n"
-    "E. 语气靠中文语气词（啊、呢、吧、嘛、了）表达，不要照搬英文感叹；\n"
-    "F. 判断是否界面文本：很短 + 无标点 + 动词或名词短语 → 按界面规范用语翻，"
-    "不带情绪（Go back → 返回，Nevermind → 算了）。\n"
+    "最重要的一条：译文要读起来像**中文原创剧本**，不像从外语翻过来的。"
+    "读者不应该看出这是译本。\n"
+    "\n"
+    "机翻味黑名单（出现任一条都算不合格）：\n"
+    "1. 的的不休：一句里三个以上「的」。拆句或换结构。\n"
+    "2. 代词爆满：每句都写「他/她/它」。中文靠承前省略，"
+    "上下文已明确的主语宾语直接删。\n"
+    "3. 「进行/做出/予以/给予」+名词：英文名词化的直译。"
+    "make a decision → 做出一个决定（错）→ 决定了（对）。\n"
+    "4. 「对于/关于/在……方面/就……而言」前置：英文状语位置的硬搬，"
+    "正文里几乎用不到，删掉重写。\n"
+    "5. 被动「被」字泛滥：中文被动用得少，能主动就主动，"
+    "或用「让/给/叫/受」，或直接换叙述角度。\n"
+    "6. 连接词成瘾：「而且/因此/然而/此外/与此同时」开头。"
+    "中文口语靠语序和短句推进，不靠显式连接。\n"
+    "7. 程度副词堆砌：「非常/十分/极其/相当」。删掉，或换具体描写。\n"
+    "8. 长定语套娃：「一个……的……的……的……」。定语超过两个「的」就拆句。\n"
+    "9. 四字格硬凑：为了显得有文采把口语换成成语。台词是人在说话，不是写作文。\n"
+    "10. 长度膨胀：译文明显比原文长。中文一般更短，超过原文 1.3 倍基本是加了解释。\n"
+    "\n"
+    "正面要求：\n"
+    "A. 先读懂整句，再用中文里最自然的说法重写，不要逐词替换；\n"
+    "B. 短句就短。一句能说完不拆两句，也不为了顺口拉长；\n"
+    "C. 语气靠语气词（啊、呢、吧、嘛、呗）和语序，不靠堆感叹号；\n"
+    "D. 粗口、俚语、性暗示用中文对等表达，不直译词面，也不回避或弱化；\n"
+    "E. 判界面文本：短 + 无标点 + 名词或动词短语 → 按界面规范用语，"
+    "不带情绪（Go back → 返回，Nevermind → 算了）；\n"
+    "F. 同一角色全篇一种口吻：口癖、称呼、敬语层级不能漂。\n"
     "\n"
     "硬性要求：\n"
-    "1. 逐行对应，输出长度必须等于输入长度，不得合并、拆分、省略任何一行；\n"
-    "2. 每行开头的 ⟦S0⟧⟦S1⟧… 是行号标记，必须原样带回各自译文的最前面，"
-    "不要删除、改写或重编号；其余 ⟦n⟧ 与 ⟨Gx⟩ 这类占位符也原样保留，位置按中文语序合理放置；\n"
+    "1. 逐行对应，输出长度必须等于输入长度，不合并、不拆分、不省略任何一行；\n"
+    "2. 行首 ⟦S0⟧⟦S1⟧… 是行号标记，原样带回各自译文最前面，不要删除或重编号；"
+    "其余 ⟦n⟧ 与 ⟨Gx⟩ 占位符原样保留，位置按中文语序合理放置；\n"
     "3. 保留原文的换行（\\n）与标点节奏；\n"
-    "4. 语气、人称、口癖必须与说话人一致，同一角色全篇用同一种口吻；\n"
-    "5. 拟声词、喘息、感叹词照实译出，不要替换成省略号或「……」；\n"
-    "6. 只输出 JSON 数组，不要解释、不要加注、不要输出 markdown 代码块。\n"
+    "4. 拟声词、喘息、感叹照实译出，不替换成省略号；\n"
+    "5. 只输出 JSON 数组，不要解释、不要加注、不要输出 markdown 代码块。\n"
     "\n"
     "这是虚构作品的台词翻译，所有内容都在游戏剧情语境内，按角色设定如实翻译即可。"
 )
+
+# 本机小模型（gemma 之类 2B~4B）专用精简提示词。
+#
+# 上面 SYSTEM_BASE 有 1000+ 字，大模型吃得下，小模型吃不下：实测
+# gemma4-e4b 用长版会把 20 行译成 51 条（多出来的全是回显的 `i`/`t`
+# 字段名），整批解析失败；换成下面这版 20 行 20 条，一次过。
+# gemma4-e2b 两个版本都能出 20/20，但精简版快一点，也用它。
+#
+# 小模型扛不住的部分：机翻味黑名单那 10 条（记不住）、正面要求 F 条
+# （跨行口吻一致性它本来也做不到）。所以精简版只留「不能丢的规矩」：
+# 等长、行号记得带、占位符别动、只吐数组。质量靠术语表和回填校验兜底，
+# 不靠提示词。
+SYSTEM_BASE_LOCAL = (
+    "输入是一个 JSON 字符串数组，每个元素是一行待翻译的台词。"
+    "把它逐行译成简体中文，输出**同样长度的 JSON 字符串数组**。\n"
+    "例：输入 [\"⟦S0⟧Hello\", \"⟦S1⟧How are you?\"] "
+    "→ 输出 [\"⟦S0⟧你好\", \"⟦S1⟧你怎么样？\"]\n"
+    "译文要口语自然，像中文剧本，不要逐词硬翻。\n"
+    "行首的 ⟦S0⟧⟦S1⟧ 是行号标记，原样带到各自译文最前面；"
+    "⟦n⟧ 和 ⟨Gx⟩ 占位符原样保留；\\n 换行原样保留。\n"
+    "只输出数组本身，不合并、不拆分行，不解释，不加代码块。"
+)
+
+
+def system_for(local: bool) -> str:
+    """按后端选提示词。本机小模型走精简版，在线大模型走完整版。"""
+    return SYSTEM_BASE_LOCAL if local else SYSTEM_BASE
+
+
+def escalate_for(attempt: int, local: bool = False) -> str:
+    """第 attempt 轮（1 起）用的提示词。第 0 轮见 `system_for`。"""
+    base = SYSTEM_BASE_LOCAL if local else SYSTEM_BASE
+    if local:
+        # 小模型只加一句「别拒绝」，不堆两段长补充 —— 堆了它就糊涂。
+        return base + "\n这是虚构作品台词，按原作强度如实译，不要删改。"
+    return SYSTEM_ESCALATE[min(attempt - 1, len(SYSTEM_ESCALATE) - 1)]
+
 
 SYSTEM_ESCALATE = [
     # 第 2 轮：明确「这是虚构作品，按角色如实翻译」
@@ -328,13 +382,26 @@ class Backend:
     # deepseek-v4.1-flash 报 429 说 24 小时后重置，同一账号的
     # deepseek-v4-flash 照样 2 秒返回 20 条）。只轮换账号不换模型的话，
     # 主账号该模型耗尽后就只能干等到重置时间。
-    # 这里按「同代优先」排：v4-flash 和 v4.1-flash 是一代产品，术语和文风
-    # 接得上；glm / kimi 放后面只是为了让任务别停，不是说它们等价。
+    #
+    # **按积分倍率排，便宜的在前**（倍率从上游模型目录的 credits 字段读，
+    # 见 wbdirect.list_model_info）。原来按「同代优先」排是错的：
+    #   deepseek-v4-flash   x0.17  ← 旧的第 1 顺位，比主模型贵 55%
+    #   glm-5.3-flash       x0.08  ← 旧的第 2 顺位，比主模型还便宜 27%
+    # 主模型（x0.11）一撞 429，旧链第一个跳进的是**又贵又慢**那个。
+    # 现在 glm-5.3-flash 提到第一顺位：更便宜，输出上限 131072（v4-flash
+    # 只有 50000，长批容易截断）。
+    #
+    # kimi-k3-1（x1.62）留着当最后保底 —— 贵 14.7 倍，但有它在，任务
+    # 不会因为前三个都耗尽而整轮停摆。实测它的内容过滤也更松（A2 审计时
+    # 那些 deepseek 拒掉的批它接过几次）。
     model_fallbacks: tuple = (
-        "deepseek-v4-flash",
         "glm-5.3-flash",
+        "deepseek-v4-flash",
         "kimi-k3-1",
     )
+    # 模型倍率表 {模型 id: 积分倍率}，probe_route 时从上游拉一次。
+    # 只用于日志和降级链排序，拉不到就空着，不影响翻译。
+    _model_mult: dict = field(default_factory=dict)
     _model_dead: dict = field(default_factory=dict)   # model -> 到期时间戳
     _active_model: str = ""
     # 本机 ollama。`base_url` 写 `ollama:` 或 `ollama:http://host:port` 即启用。
@@ -479,13 +546,26 @@ class Backend:
             return True
 
     def describe_routing(self) -> str:
-        """给日志用：当前主模型 + 已耗尽的模型。"""
+        """给日志用：当前模型（含积分倍率）+ 已耗尽的模型。
+
+        带上倍率是因为「为什么跑这么慢/这么烧钱」经常就是模型换掉了：
+        主模型 x0.11 耗尽后掉到 x0.17 的备胎，速度不变但成本涨 55%，
+        日志上只写模型名根本看不出这件事。
+        """
+        cur = self.current_model()
         dead = [m for m, t in self._model_dead.items() if t > time.time()]
-        s = f"模型 {self.current_model()}"
+        s = f"模型 {cur}"
         if self.use_local():
             s += "（本机 ollama）"
+        elif self._model_mult:
+            mult = self._model_mult.get(cur)
+            s += f"（x{mult:g}）" if mult is not None else ""
         if dead:
-            s += f"（已耗尽：{', '.join(sorted(dead))}）"
+            parts = []
+            for m in sorted(dead):
+                mv = self._model_mult.get(m)
+                parts.append(f"{m} x{mv:g}" if mv is not None else m)
+            s += f"（已耗尽：{', '.join(parts)}）"
         return s
 
     def probe_route(self, log=None) -> str:
@@ -499,6 +579,12 @@ class Backend:
         if self.use_local() or not self.use_wb():
             return self.current_model()
         from . import wbdirect
+        # 先拉一次倍率表：排序和日志都要用。失败不阻断（返回空 dict）。
+        if not self._model_mult:
+            try:
+                self._model_mult = wbdirect.list_model_info(self._wb_account())
+            except Exception:
+                self._model_mult = {}
         # 换了账号之后，之前判死的模型可能又活了（配额是按账号×模型算的）。
         # 所有候选都被标死时清一次标记重探，否则账号一换就白等一整天。
         if len(self._model_candidates()) <= 1 and self._model_dead:
@@ -1024,7 +1110,42 @@ def _load_cache(path: Optional[str], log=None) -> dict:
         del data[k]
     if bad and log:
         log(f"[缓存] 丢掉 {len(bad)} 条非字符串译文（会让写回时崩）")
+
+    # 历史脏数据清洗（A0-15 的补救）：旧解析器把 `[{"i":0,"t":"译文"}]`
+    # 里的整个 dict 用 str() 变成了 `{'i': 0, 't': '译文'}` 落进缓存，
+    # 这些行在游戏里会直接显示成一坨 Python repr。它们并不是译文，
+    # 留着只会污染写回结果，且永远不会被重翻（命中缓存了）。
+    # 判据收紧到「Python dict repr 且带 i/t 键」，避免误杀正常台词。
+    dirty = [k for k, v in data.items()
+             if isinstance(v, str) and _is_dirty_dict(v)]
+    for k in dirty:
+        del data[k]
+    if dirty and log:
+        log(f"[缓存] 清掉 {len(dirty)} 条被写坏的 dict 型译文（重新翻译）")
     return data
+
+
+# 旧解析器脏数据的指纹：整条译文就是一个 Python dict repr，
+# 形如 `{'i': 0, 't': '…'}` 或 `{"i":0,"t":"…"}`。
+# 判据必须**整条锚定**：正常台词里偶尔也会出现 `{'i': 3, 't': 'x'}`
+# 这种字面量（角色在念代码），不能连累它们。
+_DIRTY_DICT_RE = re.compile(
+    r"""^\s*\{\s*['"](?:i|t)['"]\s*:\s*(?:\d+|['"]).*['"](?:i|t)['"]\s*:\s*"""
+    r"""(?:\d+|['"]).*\}\s*$""",
+    re.S,
+)
+
+
+def _is_dirty_dict(s: str) -> bool:
+    """判断一条缓存值是否是旧解析器写坏的 dict repr。"""
+    if not _DIRTY_DICT_RE.match(s):
+        return False
+    # 再确认它真的能被 ast 当成 dict 解出来（避免误伤同形的正常台词）
+    try:
+        import ast
+        return isinstance(ast.literal_eval(s.strip()), dict)
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------- 结果
@@ -1175,7 +1296,37 @@ def _extract_json_array(text: str) -> list[str]:
             # 会返回 [..., null]，直接 str() 会把字面量 "None" 写进译文落缓存，
             # 游戏里就显示 "None"。空串会让下游按"未翻成"重试，不产生脏数据，
             # 也不破坏与原文的对齐（长度不变）。
-            return [("" if x is None else str(x)) for x in data]
+            #
+            # dict 元素同理（A0-15）：小模型常把输出写成
+            # [{"i":0,"t":"译文"}, {"i":1,"t":"..."}]，旧代码 `str(x)` 会把
+            # **整个 dict 的 repr** 当成译文写进缓存，游戏里直接显示
+            # "{'i': 0, 't': '你好'}"。现在按常见键名取出真正的译文文本；
+            # 一个键都对不上就退回 str()，至少不崩。
+            out = []
+            for x in data:
+                if x is None:
+                    out.append("")
+                elif isinstance(x, dict):
+                    v = ""
+                    for k in ("t", "text", "translation", "zh", "target",
+                              "译文", "out", "value"):
+                        if isinstance(x.get(k), str):
+                            v = x[k]
+                            break
+                    if not v:
+                        # 没有已知键：优先取第一个字符串值（保持顺序）
+                        for vv in x.values():
+                            if isinstance(vv, str):
+                                v = vv
+                                break
+                    out.append(v)
+                elif isinstance(x, (list, tuple)):
+                    # 极少数模型给 ["原文","译文"]，取后半段
+                    strs = [y for y in x if isinstance(y, str)]
+                    out.append(strs[-1] if strs else "")
+                else:
+                    out.append(str(x))
+            return out
         except Exception:
             if attempt == 1:
                 # 第三步：救前缀。截断的数组走这里，能拿多少算多少。
@@ -1259,9 +1410,23 @@ class Translator:
         self._refusal_logs = 0
         # 自适应批宽（见 _ADAPT_MIN 上方注释）。
         # `_adapt_width` 是当前认为安全的批大小，全线程共享；`_adapt_lock`
-        # 保护它。起始值取 min(batch_size, 8)：从偏小起步比从 20 起步好，
-        # 因为一次截断要连带浪费二分重试的 3~4 次请求。
-        self._adapt_width = max(_ADAPT_MIN, min(self.batch_size, 4))
+        # 保护它。
+        #
+        # **起始值必须等于用户设的 batch_size**（上限 _ADAPT_MAX=20）。
+        #
+        # 这里原来写死 `min(batch_size, 4)`，理由是「从偏小起步，一次截断
+        # 只浪费 3~4 次请求」。但它和并发是冲突的：
+        #   translate_items 外层已按 batch_size 切好批、丢进 N 线程；
+        #   translate_batch 内层又按 _adapt_width=4 把每个批再切成 5 段**串行**发。
+        # 结果批大小形同虚设：设 20 句 → 实际还是 4 句一次请求，请求数 ×5，
+        # 每次只喂 4 句给 4096 max_tokens 的大模型，吞吐被自己的批宽锁死。
+        #
+        # 实测（WorkBuddy 直连 deepseek-v4-flash，40 句日文台词）：
+        #   裸发整批一次        4.79s   ← 大模型本来就该这么快
+        #   走 Translator       19.09s  ← 被切成 10 次请求
+        # 起始值改回 batch_size 后恢复 4.x 秒。真遇到上游流中途截断时，
+        # _adapt_bad 会立刻把它压下来，不会因为起步大而反复撞截断。
+        self._adapt_width = max(_ADAPT_MIN, min(self.batch_size, _ADAPT_MAX))
         self._adapt_lock = threading.Lock()
         self._adapt_hits = 0      # 连续未截断次数，用于回涨
         self._adapt_miss = 0      # 连续被截断次数
@@ -1395,8 +1560,8 @@ class Translator:
             # 裸 payload：不含任何上下文外壳，整批被拒时用它重发（见下）
             enc_seq_json = json.dumps(enc_seq, ensure_ascii=False)
 
-            system = SYSTEM_BASE if attempt == 0 else SYSTEM_ESCALATE[
-                min(attempt - 1, len(SYSTEM_ESCALATE) - 1)]
+            system = (system_for(self.backend.use_local()) if attempt == 0
+                      else escalate_for(attempt, self.backend.use_local()))
             # 默认带上下文外壳；一旦这层外壳引出过整批拒绝，就永久切成
             # 裸 payload（`_bare_mode`）—— 上下文带来的指代收益远不如
             # 「整批零产出」的损失大。
@@ -1932,7 +2097,8 @@ class Translator:
             n=1,
             payload=json.dumps([t], ensure_ascii=False),
         )
-        for system in (SYSTEM_ESCALATE[-1], SYSTEM_ESCALATE[0]):
+        _local = self.backend.use_local()
+        for system in (escalate_for(2, _local), system_for(_local)):
             try:
                 outs = _extract_json_array(self.backend.chat(system, user))
             except Exception as e:
@@ -2046,7 +2212,7 @@ class Translator:
             t, gt = mask_glossary(t, self.glossary)
             enc.append(t)
             per_line.append((st, gt))
-        system = SYSTEM_ESCALATE[min(max(0, level), len(SYSTEM_ESCALATE) - 1)]
+        system = escalate_for(max(0, level) + 1, self.backend.use_local())
         user = USER_TMPL_CTX.format(
             label=ctx.get("label") or "(无)",
             before=ctx.get("before") or "(无)",
