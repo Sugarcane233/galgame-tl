@@ -16,6 +16,7 @@
 - [游戏库](#游戏库)
 - [支持的引擎](#支持的引擎)
 - [翻译模型](#翻译模型)
+- [多语言游戏：只翻一套源语言](#多语言游戏只翻一套源语言)
 - [三道翻译流水线](#三道翻译流水线)
 - [为什么不会被拒绝](#为什么不会被拒绝)
 - [精度怎么保证](#精度怎么保证)
@@ -320,6 +321,100 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 
 但要去 DSH 设置里手动复制 Bearer token 填进 API Key——那把 token 每次
 插件重启都会换，写死不了。
+
+### 方式 B2：本机 Ollama（完全离线）
+
+来源选「本机 Ollama」，地址默认 `ollama:`（走本机 `127.0.0.1:11434`），
+不用填 API Key，也不联网。GUI 里点「探测 / 刷新模型」自动列出本机已导入
+的模型。
+
+**为什么单独做一个后端，而不是走「OpenAI 兼容」填 `:11434/v1`**：两条硬
+理由，都是实测出来的。
+
+一是**关思考**。gemma4 / qwen3 这类是 thinking 模型，默认先吐一大段推理，
+翻译任务完全用不上：
+
+```
+5 句短批，gemma4-e2b-abl，同一条 prompt
+think=True    17.3s   727 tok
+think=False    1.6s    57 tok   ← 快 10.8 倍，译文质量相同
+```
+
+那 700 个 token 全是白烧的（42 tok/s 下就是 16 秒）。`think: false` 只有
+ollama 原生的 `/api/chat` 认，OpenAI 兼容层没有这个字段。
+
+二是**吞吐可见**。`/api/chat` 的响应带 `eval_count` / `eval_duration`，
+日志里能直接打 `出 57 tok (46 tok/s) | 入 157 tok`，跑得动还是跑不动一眼
+看得出，不用猜。
+
+CLI 用法：
+
+```bash
+./gtl run "/path/to/Game" --base-url ollama: --model gemma4-e2b-abl:latest
+```
+
+本机实测（RX 6700S 8G / gfx1032，`HSA_OVERRIDE_GFX_VERSION=10.3.0`）：
+
+| 模型 | 参数 | 5 句短批 | 特点 |
+|---|---|---|---|
+| `gemma4-e2b-abl:latest` | 4.6B | **1.4s** | 默认选它，快且够用 |
+| `gemma4-e4b-abl:latest` | 7.5B | 2.1s | 措辞更顺，慢一点 |
+| `qwen3-8b-abliterated:latest` | 8.2B | 3~4s | 更准，长句更稳 |
+
+术语表在这种模式下照常工作（自动生成走同一个 `backend.chat`）。实测
+6 句台词 1.1 秒生成 2 条（`Ryouma→亮马`、`Shrine→神社`），带术语的翻译
+里 `Aoi→葵` 也正确还原。
+
+**注意本机模型的批大小**：`gemma4-e2b` 输出上限小（默认 `num_predict`
+2048），20 句长台词会截断。程序的自适应批宽会自动收窄，但想把速度拉满
+就把「每批句数」调到 5~8。
+
+### 多语言游戏：只翻一套源语言
+
+不少游戏（尤其 Unity）会把同一份剧本按语种各存一份资源。翻开
+`resources.assets` 能看到 N 个同名 TextAsset，只有 `path_id` 不同，
+同一个行号下就是同一句台词的不同语言版本：
+
+```
+line 2  pid280  El leve olor a cloro, el silbato de la competición...   (西班牙语)
+        pid312  淡淡的消毒水味，比赛的哨声，还有放眼望去满池子穿着紧身泳衣的女人...  (简体中文)
+        pid339  淡淡的消毒水味，比賽的哨聲，還有放眼望去滿池子穿著緊身泳衣的女人......  (繁体中文)
+        pid381  ほのかな塩素の匂い、競技用ホイッスルの音、そして...         (日文)
+```
+
+不整理的话有三重浪费：**官方中文被当原文重翻**（机翻打不过官中，纯属
+把好东西弄坏）、**同一句被翻 3~5 遍**（时间、token、钱全乘上去）、
+**中文译文写回繁体那份资源**（游戏设成简体还是显示繁体）。
+
+规则（`core/langpick.py`，GUI 的「源语言」下拉 / CLI 的 `--lang-source`）：
+
+| 情况 | 行为 |
+|---|---|
+| 自带简体或繁体中文 | **直接告诉你不用翻**，在游戏设置里切语言即可，不动机翻 |
+| 没中文，有英文和日文 | 只翻**英文**版本 |
+| 没中文，没英文，有日文 | 只翻**日文**版本 |
+| 没有多语种副本 | 原样翻译（单语种游戏走这条，不干预） |
+| 只有一堆小语种 | 退西班牙语（拉丁语系最接近），再不行按体量最大那套 |
+
+判定是**块级**的：整块 4740 条里 3360 条是中文，这块就判中文，比逐条判稳
+得多。少数混排块才退回逐条判（靠假名/汉字/韩文/西里尔/泰文/西语虚词/英语
+虚词的特征）。
+
+实测效果（Lifeguard Holic，8 个语种版本）：73476 条 → 筛出 36828 条，
+**省掉 50%**，唯一句 36610 → 16544。
+
+强制改口径：
+
+```bash
+# 自带中文也要重翻（对官中不满意时才用）
+./gtl run "/path/to/Game" --lang-force
+
+# 强制按日文原文翻（不管有没有英文版）
+./gtl run "/path/to/Game" --lang-source ja
+
+# 完全不做语种整理（排障用：确认是不是筛错了）
+./gtl run "/path/to/Game" --lang-keep-all
+```
 
 ### 方式 C：任意 OpenAI 兼容端点
 
@@ -1713,6 +1808,8 @@ galgame-tl/
 │   ├── wbdirect.py        WorkBuddy 直连上游（免 token，推荐，274 行）
 │   ├── nvfallback.py      NVIDIA Nemotron 兜底（320 行）
 │   ├── gfallback.py       谷歌翻译兜底（254 行）
+│   ├── langpick.py        多语言副本整理：只留一套源语言（原始 47099 条 → 1/5）
+│   ├── ollama.py          本机 Ollama 后端（think 开关 + tok/s）
 │   ├── simplify.py        繁转简清洗（141 行）
 │   ├── shortcut.py        .desktop 启动快捷方式（678 行）
 │   ├── library.py         游戏库：记录 / 探查 / 删除计划（882 行）
@@ -1741,6 +1838,8 @@ galgame-tl/
 | `engines` | `EngineAdapter` 基类：`can_handle` / `prepare` / `extract` / `apply` / `finalize` | `get_adapter(engine, variant)` |
 | `llm` | `Backend`（端点/模型/鉴权）+ `Translator`（缓存/批/并发/三道兜底） | `looks_like_refusal` / `protect` / `mask_glossary` |
 | `glossary` | 静态扫描 + 语料统计 + 模型确认 | `scan_character_defs` / `collect_candidates` / `build` |
+| `langpick` | 多语言副本对齐、语种判定、只留一套源语言；自带中文则中止 | `plan(items, source, force)` → `(LangPlan, kept)` |
+| `ollama` | 本机 Ollama `/api/chat`（认 `think`，带 tok/s 统计） | `host_of` / `is_local_base` / `list_models` / `chat` |
 | `pipeline` | 七步流程：detect → prepare → extract → glossary → translate → apply → finalize | `Pipeline.run(steps)` |
 | `vxace` | RGSSAD v1/v2/v3 解包与重打包、rvdata2 文本定位、InstallShield 拆包 | `unpack` / `repack` / `collect` / `apply_all` |
 | `shortcut` | 生成 `.desktop`（图标优先游戏原图，找不到才画字母图） | `create(root, det, title)` |

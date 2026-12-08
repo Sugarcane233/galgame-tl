@@ -293,6 +293,21 @@ USER_TMPL_CTX = (
     "输出这 {n} 行的译文 JSON 数组。"
 )
 
+# 上游内容审核会在**流中途**掐断（不是开头拒答）：前面几条译文正常，
+# 某一处之后突然塞一句 `Sorry, I can't respond to this question.` 然后关流。
+# 实测 Lifeguard Holic（西语 R18）在 5~6 条之间稳定踩线，而批 20 的请求
+# 因此永远只拿回 4~5 条：
+#
+#   发 2 → 收 2 ✓    发 6 → 收 5 ✗
+#   发 4 → 收 4 ✓    发 10 → 收 8 ✗
+#   发 5 → 收 5 ✓    发 20 → 收 4 ✗
+#
+# 旧实现靠「数量不足 → 二分 → 逐句」补救，一批 20 句要 51 次请求、
+# 43 秒翻 17 句（0.46 句/秒），玩家看到的就是「越跑越慢」。
+# 自适应批宽按实测收敛到安全值，一次请求就能装满。
+_ADAPT_MIN = 2      # 最小批宽（再小就该逐句了）
+_ADAPT_MAX = 20     # 上限，不超过用户设的 batch_size
+
 
 # ------------------------------------------------------------------ 后端
 @dataclass
@@ -322,9 +337,21 @@ class Backend:
     )
     _model_dead: dict = field(default_factory=dict)   # model -> 到期时间戳
     _active_model: str = ""
+    # 本机 ollama。`base_url` 写 `ollama:` 或 `ollama:http://host:port` 即启用。
+    # 不走 OpenAI 兼容层是为了 `think: false`（关掉思考，实测快 11 倍）和
+    # 拿到 tok/s 统计，见 core/ollama.py 模块头。
+    local: bool = False
+    local_think: bool = False
+    num_predict: int = 2048
 
     def use_wb(self) -> bool:
         return bool(self.wb) or self.base_url.startswith("workbuddy:")
+
+    def use_local(self) -> bool:
+        if self.local:
+            return True
+        from . import ollama as _ol
+        return _ol.is_local_base(self.base_url)
 
     def _wb_account(self):
         if self._wb_acc is None:
@@ -373,6 +400,9 @@ class Backend:
         return b + "/chat/completions"
 
     def list_models(self) -> list[str]:
+        if self.use_local():
+            from . import ollama as _ol
+            return _ol.list_models(self.base_url)
         if self.use_wb():
             from . import wbdirect
             try:
@@ -452,6 +482,8 @@ class Backend:
         """给日志用：当前主模型 + 已耗尽的模型。"""
         dead = [m for m, t in self._model_dead.items() if t > time.time()]
         s = f"模型 {self.current_model()}"
+        if self.use_local():
+            s += "（本机 ollama）"
         if dead:
             s += f"（已耗尽：{', '.join(sorted(dead))}）"
         return s
@@ -464,7 +496,7 @@ class Backend:
         「模型 deepseek-v4.1-flash」再看到 1 句/秒，根本对不上。
         探一次只花不到 1 秒（限流是立刻返回的，不会挂住）。
         """
-        if not self.use_wb():
+        if self.use_local() or not self.use_wb():
             return self.current_model()
         from . import wbdirect
         # 换了账号之后，之前判死的模型可能又活了（配额是按账号×模型算的）。
@@ -507,7 +539,24 @@ class Backend:
                              temperature=self.temperature if temperature is None else temperature,
                              timeout=self.timeout)
 
-    def chat(self, system: str, user: str, temperature: Optional[float] = None) -> str:
+    def chat(self, system: str, user: str, temperature: Optional[float] = None,
+             think: Optional[bool] = None) -> str:
+        """发一次对话。`think` 覆盖本机模型的思考开关。
+
+        为什么需要这个覆盖：**翻译**和**筛术语**对思考的需求相反。
+        * 翻译是逐句替换，不需要推理，关掉思考快 11 倍（17.3s → 1.6s）。
+        * 筛术语要判断「这个词是不是专有名词」，得推理。实测 4.6B 模型
+          `think=False` 时对 15 个人名候选直接吐 `{"terms":[]}`，
+          `think=True` 才正确给出「龍馬→龙马、蒼唯→苍唯…」。
+        所以默认关、需要时由调用方显式打开。
+        """
+        if self.use_local():
+            from . import ollama as _ol
+            return _ol.chat(
+                self.base_url, self.model, system, user,
+                temperature=self.temperature if temperature is None else temperature,
+                num_predict=self.num_predict, timeout=self.timeout,
+                think=self.local_think if think is None else bool(think))
         if self.use_wb():
             from . import wbdirect
             # 降级是逐模型尝试的：模型级配额耗尽不等于账号坏了，
@@ -1208,6 +1257,17 @@ class Translator:
                       "nv_used": 0, "nv_failed": 0,
                       "gf_used": 0, "gf_failed": 0}
         self._refusal_logs = 0
+        # 自适应批宽（见 _ADAPT_MIN 上方注释）。
+        # `_adapt_width` 是当前认为安全的批大小，全线程共享；`_adapt_lock`
+        # 保护它。起始值取 min(batch_size, 8)：从偏小起步比从 20 起步好，
+        # 因为一次截断要连带浪费二分重试的 3~4 次请求。
+        self._adapt_width = max(_ADAPT_MIN, min(self.batch_size, 4))
+        self._adapt_lock = threading.Lock()
+        self._adapt_hits = 0      # 连续未截断次数，用于回涨
+        self._adapt_miss = 0      # 连续被截断次数
+        # 裸 payload 模式：context 外壳被审核整批拒掉一次之后就切过来，
+        # 之后不再发带上下文/标签的外壳（见 _translate_batch_inner 注释）。
+        self._bare_mode = False
         # 限流退避：命中 429 后所有线程一起等，且等得越来越久。
         # 上游给的是「几点重置」，但那个时间可能是几小时后，等不起；
         # 指数退避到 60s 上限，配合降并发就能慢慢磨过去。
@@ -1257,6 +1317,42 @@ class Translator:
 
     # ---------------------------------------------------------- 单批翻译
     def translate_batch(self, srcs: list[str], ctx: Optional[dict] = None) -> BatchResult:
+        """按**自适应批宽**切段，逐段送 _translate_batch_inner，结果合并。
+
+        为什么必须在最外层切：上游审核是流中途掐断的（见 _ADAPT_MIN 上方
+        那张实测表）。一次发 20 句只能拿回 4~5 条，剩下的靠「数量不足 →
+        二分 → 逐句」补救，20 句烧 51 次请求。按安全宽度一次发 5 句则
+        5 句全中，20 句只要 4 次请求。
+
+        宽度由 _adapt_bad / _adapt_ok 在线调整；这里每轮重新读，所以
+        同一次调用里后面的段能吃到前面段学到的宽度。
+        """
+        ctx = ctx or {}
+        pairs: list[tuple[str, str]] = []
+        deferred: list[str] = []
+        errs: list[str] = []
+        attempts = 0
+        rest = list(srcs)
+        guard = 0
+        while rest:
+            width = self._adapt_get()
+            head = rest[:width]
+            res = self._translate_batch_inner(head, ctx)
+            pairs.extend(res.pairs)
+            deferred.extend(res.deferred)
+            if res.error:
+                errs.append(res.error)
+            attempts += res.attempts
+            rest = rest[len(head):]
+            guard += 1
+            if guard > 10000:      # 防御：批宽异常为 0 时不要死循环
+                deferred.extend(rest)
+                break
+        return BatchResult(pairs=pairs, deferred=deferred,
+                           error="; ".join(errs[:3]), attempts=attempts)
+
+    def _translate_batch_inner(self, srcs: list[str],
+                               ctx: Optional[dict] = None) -> BatchResult:
         """翻一批。核心设计：**每轮只发还没翻完的句子**。
 
         这样天然实现"只重试被拒的那几句"：第一轮 20 句里有 3 句被拒，
@@ -1277,6 +1373,7 @@ class Translator:
         last_err = ""
         rounds = 0
         tried_alt = False
+        tried_bare = False
 
         for attempt in range(self.max_escalate):
             if not remaining:
@@ -1295,16 +1392,24 @@ class Translator:
             # 打上运输层序号 ⟦S0⟧⟦S1⟧…，回填按序号归位而非 zip 顺序对齐。
             # 模型已被训练成「原样保留 ⟦x⟧ 占位符」，序号几乎总是能带回。
             enc_seq = _seq_wrap(enc)
+            # 裸 payload：不含任何上下文外壳，整批被拒时用它重发（见下）
+            enc_seq_json = json.dumps(enc_seq, ensure_ascii=False)
 
             system = SYSTEM_BASE if attempt == 0 else SYSTEM_ESCALATE[
                 min(attempt - 1, len(SYSTEM_ESCALATE) - 1)]
-            user = USER_TMPL_CTX.format(
-                label=label or "(无)",
-                before=before or "(无)",
-                after=after or "(无)",
-                n=len(enc),
-                payload=json.dumps(enc_seq, ensure_ascii=False),
-            )
+            # 默认带上下文外壳；一旦这层外壳引出过整批拒绝，就永久切成
+            # 裸 payload（`_bare_mode`）—— 上下文带来的指代收益远不如
+            # 「整批零产出」的损失大。
+            if self._bare_mode:
+                user = enc_seq_json
+            else:
+                user = USER_TMPL_CTX.format(
+                    label=label or "(无)",
+                    before=before or "(无)",
+                    after=after or "(无)",
+                    n=len(enc),
+                    payload=enc_seq_json,
+                )
             # 限流重试放在**内层** while 里，不消耗 attempt。
             #
             # 审计 P0-03：旧代码把 429 的 `continue` 直接指向外层
@@ -1362,6 +1467,56 @@ class Translator:
                 if looks_like_refusal(raw, remaining[0]):
                     with self._lock:
                         self.stats["refused"] += 1
+                    # 先试「裸 payload」再考虑换模型 / 拆小批。
+                    #
+                    # 2026-12-08 实测（Lifeguard Holic，西语 R18）：真正触发
+                    # 整批拒绝的是**上下文外壳**，不是台词内容本身。同一批
+                    # 8 句，五种外壳的对比：
+                    #
+                    #   A 裸 JSON 数组        1.5s → 拿回 5 条（部分成功）
+                    #   B 加一句中文指令      0.5s → 整批拒绝
+                    #   C 中文标签+上文       0.5s → 整批拒绝
+                    #   D 英文极简指令        0.5s → 整批拒绝
+                    #   E 现有 USER_TMPL_CTX  0.4s → 整批拒绝
+                    #
+                    # 也就是说 `场景标签 / 上文 / 下文` 这套「分析任务」的外壳
+                    # 会把请求从「翻译」推到「处理敏感内容」，审核直接整批拦下；
+                    # 只发纯 JSON 数组则按普通翻译放行（仍会在第 4~5 条处
+                    # 被流中途截断，那是内容层面的，靠自适应批宽处理）。
+                    #
+                    # 丢掉外壳的代价只是没有上下文参考 —— 比整批零产出好太多。
+                    if attempt == 0 and not tried_bare:
+                        tried_bare = True
+                        try:
+                            raw_bare = self.backend.chat(system, enc_seq_json)
+                        except Exception:
+                            raw_bare = ""
+                        if raw_bare and not looks_like_refusal(raw_bare, remaining[0]):
+                            try:
+                                outs_bare = _extract_json_array(raw_bare)
+                            except Exception:
+                                outs_bare = []
+                            if outs_bare:
+                                dst_b, tagged_b = _decode_seq(outs_bare, len(remaining))
+                                src_b = dst_b if tagged_b else outs_bare
+                                n_before = len(done_map)
+                                for s_, g_, (st_, gt_) in zip(
+                                        remaining, src_b, per_line):
+                                    t_b = finalize_one(s_, g_, st_, gt_)
+                                    if t_b:
+                                        done_map[s_] = t_b
+                                remaining = [s_ for s_ in remaining
+                                             if s_ not in done_map]
+                                if len(done_map) > n_before:
+                                    self._bare_mode = True
+                                    self.log(f"  去掉上下文外壳重发："
+                                             f"{len(done_map) - n_before} 句通过"
+                                             f"（上下文会让审核整批拦下，"
+                                             f"后续改发裸数组）")
+                                    last_err = "去掉外壳重发"
+                                    if remaining:
+                                        continue
+                                    break
                     # 整批被内容审核打回（不是"少了几条"，是一句都没给）。
                     # 这是**连坐**：一批 20 句里只要有 1 句露骨台词，模型
                     # 就整批回「抱歉，系统检测到…」，其余 19 条正常句子陪葬。
@@ -1422,6 +1577,9 @@ class Translator:
 
             fixed = self._repair_length(outs, len(enc))
             if fixed is None:
+                # 自适应批宽：这次发 len(enc) 只拿回 len(outs) 条，
+                # 说明在这个位置附近被上游截断了，把宽度压下来。
+                self._adapt_bad(len(enc), len(outs))
                 # 数量不足。两种原因：
                 #   a) 模型偷懒少译了几行；
                 #   b) 上游内容审核在流中途掐断（The Last Sovereign 实测：
@@ -1492,6 +1650,9 @@ class Translator:
                     done_map[src] = text
                     got_any = True
 
+            if len(outs) >= len(enc):
+                # 整批完整返回 → 宽度可以慢慢涨回去
+                self._adapt_ok(len(enc))
             if got_any and len(next_remaining) < len(remaining):
                 # 有进展：剩下的下一轮单独发
                 if next_remaining:
@@ -1922,6 +2083,49 @@ class Translator:
             # 无序号分支同样先剥残留序号（A0-11）
             out.append((s_, finalize_one(s_, strip_seq(got), st, gt)))
         return out
+
+    # -------------------------------------------------- 自适应批宽
+    def _adapt_get(self) -> int:
+        """当前认为安全的批宽。"""
+        with self._adapt_lock:
+            return self._adapt_width
+
+    def _adapt_ok(self, sent: int) -> None:
+        """一次请求完整返回：连续命中就慢慢把批宽涨回去。
+
+        为什么要回涨：不同游戏、不同段落的内容敏感度差很多。一个开头几章
+        特别露骨的游戏会把宽度压到 3，之后正常的日常对话却还被锁在 3 句
+        —— 那时候一次请求翻 3 句是纯粹浪费往返。
+        """
+        with self._adapt_lock:
+            self._adapt_miss = 0
+            self._adapt_hits += 1
+            # 连续 6 次完整返回才涨 1 点，涨得慢、掉得快（见 _adapt_bad）
+            if self._adapt_hits >= 6 and self._adapt_width < _ADAPT_MAX:
+                self._adapt_width = min(_ADAPT_MAX, self._adapt_width + 1)
+                self._adapt_hits = 0
+
+    def _adapt_bad(self, sent: int, got: int) -> None:
+        """一次请求被中途截断：把批宽压到「这次实际拿到的条数」附近。
+
+        压到 got 而不是 sent//2：实测截断点很稳定（同一段内容反复发都是
+        第 5 条），压到刚好的量能最大化每次请求的产出。got 太小就退到
+        sent//2，避免一次异常把宽度打到 1（逐句翻 24000 句要几小时）。
+        """
+        with self._adapt_lock:
+            self._adapt_hits = 0
+            self._adapt_miss += 1
+            if got <= 0:
+                target = max(_ADAPT_MIN, sent // 2)
+            else:
+                target = max(_ADAPT_MIN, min(got, max(_ADAPT_MIN, sent - 1)))
+            if target < self._adapt_width:
+                if self._adapt_miss >= 2 or target <= self._adapt_width // 2:
+                    old = self._adapt_width
+                    self._adapt_width = target
+                    if self._adapt_miss == 2:
+                        self.log(f"  批宽自适应：{old} → {target} 句"
+                                 f"（上游在第 {got} 条附近截断）")
 
     @staticmethod
     def _repair_length(outs: list[str], n: int) -> Optional[list[str]]:

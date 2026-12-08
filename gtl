@@ -209,6 +209,7 @@ def cmd_run(a):
     if not explicit_glossary:
         a.glossary = str(DEFAULT_GLOSSARY) if DEFAULT_GLOSSARY.exists() else ""
     wb = a.base_url.startswith("workbuddy:")
+    local = a.base_url.startswith("ollama:") or "11434" in a.base_url
     backend = Backend(
         name=a.backend_name,
         base_url=a.base_url,
@@ -216,6 +217,7 @@ def cmd_run(a):
         key=a.key,
         timeout=a.timeout,
         wb=wb,
+        local=local,
     )
     opts = PipelineOptions(
         target=a.target,
@@ -243,10 +245,16 @@ def cmd_run(a):
         unity_lang=getattr(a, "unity_lang", "") or "zh-CN",
         unity_from_lang=getattr(a, "unity_from_lang", "") or "en",
         unity_verify=getattr(a, "unity_verify", False),
+        lang_arrange=not getattr(a, "lang_keep_all", False),
+        lang_source=getattr(a, "lang_source", "auto") or "auto",
+        lang_force=getattr(a, "lang_force", False),
+        lang_keep_all=getattr(a, "lang_keep_all", False),
     )
     r = Pipeline(opts, _emit).run()
     print("\n" + "=" * 60)
     print(r.summary())
+    if r.skip_reason:
+        print("\n" + r.skip_reason)
     if r.ported:
         print("移植: " + r.ported)
     if r.shortcut_path:
@@ -279,9 +287,10 @@ def main():
     p = sub.add_parser("run", help="全自动")
     p.add_argument("target")
     # 用 workbuddy: 走 WorkBuddy 直连（免 token），其他值当 OpenAI 兼容端点
-    p.add_argument("--base-url", default="workbuddy:",
-                   help="workbuddy: 走 WorkBuddy 直连；否则是 OpenAI 兼容端点")
-    p.add_argument("--model", default="deepseek-v4.1-flash")
+    p.add_argument("--base-url", default="ollama:",
+                   help="ollama: 走本机 Ollama（离线，关思考，默认 11434）；"
+                        "workbuddy: 走 WorkBuddy 直连；否则是 OpenAI 兼容端点")
+    p.add_argument("--model", default="gemma4-e2b-abl:latest")
     p.add_argument("--key", default="")
     p.add_argument("--backend-name", default="openai")
     # 默认指向仓库根的 glossary.json（存在才用）：GUI 默认就加载这份 109 条的
@@ -328,6 +337,15 @@ def main():
                    help="运行时替换的原文语言（默认 en）")
     p.add_argument("--unity-verify", action="store_true",
                    help="装完启动游戏一次自检（约 45 秒）")
+    # ---- 语种整理 ----
+    p.add_argument("--lang-source", default="auto",
+                   choices=["auto", "en", "ja", "zh"],
+                   help="多语言游戏的源语言（默认 auto：自带中文就跳过，"
+                        "否则优先英文，没英文退日文）")
+    p.add_argument("--lang-force", action="store_true",
+                   help="游戏自带中文也强行重翻（对官中不满意时才用）")
+    p.add_argument("--lang-keep-all", action="store_true",
+                   help="不做语种整理，所有语言副本都当原文翻（排障用）")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("windows", help="让 Windows 版游戏在 Linux 上跑起来")

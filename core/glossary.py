@@ -70,11 +70,19 @@ KANJI_RUN_RE = re.compile(r"[一-龥]{2,6}")
 # 这些 kind 不是「人物说的台词」，统计术语时会带进界面词和配置串，
 # 所以 collect_candidates 里跳过；其余 kind（dialogue / mb / ta / 未标注）
 # 一律当台词处理 —— 宁可多统计，也不要把某个引擎整片漏掉。
+#
+# `ta` 曾经在这个集合里，注释写「Unity 的 TextAsset 多为脚本/配置，非台词」。
+# 这个判断是错的：实测 Lifeguard Holic 的 47099 条 `ta` 里，
+# Main#381 有 3579 条纯日文剧本、Main#312/339 各 3360 条官中剧本，
+# 全是正文台词；真正的配置串（`# gallery_aoi_1` 这类）只占少数。
+# 把整个 kind 排掉 → Unity 游戏的术语候选恒为 0，自动术语表整个失效
+# （这跟本函数上面那段注释自己写的警告完全矛盾）。
+# 器噪的那部分交给下游的 min_freq 门槛 + STOP_* 停用表 +
+# `_too_lower` 大小写检查 + `_is_onomatopoeia` 拟声过滤去筛，不用 kind 一刀切。
 _NON_DIALOGUE_KINDS = frozenset({
     "string",    # Ren'Py 的 menu 项 / 界面文案，RPG Maker 的非 401 字符串
     "choice",    # 选项按钮
     "name",      # 数据库里的角色名（本身就是术语，已随 items 进了，不用再统计）
-    "ta",        # Unity 的化本 TextAsset（多为脚本/配置，非台词）
 })
 
 # 常见外来语/界面词：长得像术语但其实是通用词。
@@ -135,14 +143,24 @@ def _is_onomatopoeia(word: str) -> bool:
     # 压缩后 ≤2 字符的一定是拟声（Hehe→he / Mmmm→m / Oooh→oh）；
     # 3 字符要留给真词（Nya / Kay / Ash / Max 都可能只是短名），
     # 交给下面的元音规则判断。
-    if len(squeezed) <= 2:
+    # 必须同时要求原词 >= 4 字符：压缩后只剩 1~2 个字母的拟声，原词必然
+    # 是靠重复撑起来的（Mmmm / Oooh / Aaah / Hmmm）。而 Ai / Yuu 这类
+    # 两三个字母的日语罗马字名压缩后也只剩 2 个字母，却完全没有重复结构，
+    # 加长度门槛就能和拟声分开（实测 Aoi 之外 Ai / Yuu 也会被误杀）。
+    if len(squeezed) <= 2 and len(word) >= 4:
         return True
     vowels = sum(1 for c in squeezed if c in "aeiouy")
     # 完全没有元音：Mmmgh / Nnngh / Mmmph / Mmmng —— 真英文词一定有元音
     if vowels == 0:
         return True
     # 元音占比过高：Oooh / Aaaah / Mmmeaoww
-    if vowels / len(squeezed) > 0.75:
+    #
+    # 必须加 len >= 4（2026-12-08 实测误杀）：日语罗马字名大量是「连续元音」
+    # 结构，Aoi（葵）压缩后 3 个字符、元音占 3/3 = 100%，被这条直接判成
+    # 感叹词踢出候选 —— 而 Aoi 正是这类游戏里最常出现的女主名。同类还有
+    # Ai / Yuu / Uo。短词的拟声（Oooh→oh / Aaaah→ah）已经被上面的
+    # `len(squeezed) <= 2` 拦掉了，这里只管 4 字符以上的长串。
+    if len(squeezed) >= 4 and vowels / len(squeezed) > 0.75:
         return True
     # 四字符 ABAB 重复：Hehe / Haha / Mimi（笑声类）。限定长度 4 且前后
     # 两半完全相同，才不至于把 Kaylee / Clara / Type 这类真名字误杀。
@@ -502,7 +520,11 @@ def build(backend, items: list[dict], root: Optional[Path] = None,
     for idx, chunk in enumerate(chunks, 1):
         user = _build_user_prompt(chunk, samples)
         try:
-            raw = backend.chat(ANALYST_SYSTEM, user, temperature=0.1)
+            # think=True：筛术语必须让模型推理「这个词是不是专有名词」。
+            # 实测 4.6B 模型关掉思考会对一批人名候选直接吐 {"terms":[]}，
+            # 术语表整个失效；打开后才给出正确结果（多花 2~3 秒，值得）。
+            # 非本机后端不认这个参数，会忽略。
+            raw = backend.chat(ANALYST_SYSTEM, user, temperature=0.1, think=True)
         except Exception as e:
             log(f"[术语] 第 {idx} 片调用失败：{e}")
             continue

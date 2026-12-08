@@ -397,6 +397,7 @@ class MainWindow(QMainWindow):
         self.source_combo.addItems([
             "WorkBuddy（直连，免 token）",
             "WorkBuddy（本机网关，需 token）",
+            "本机 Ollama（离线，不用联网）",
             "OpenAI 兼容（自定义）",
         ])
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
@@ -535,6 +536,29 @@ class MainWindow(QMainWindow):
             "代价是以后要用 run_bepinex.sh 启动游戏（会顺手做成快捷方式）。\n"
             "只在识别到 Unity 时生效。")
         oc.addWidget(self.unity_rt_check, 4, 0, 1, 2)
+
+        # ---- 语种整理 ----
+        self.lang_combo = SkinComboBox()
+        self.lang_combo.addItems([
+            "自动（自带中文就跳过；否则先英文，没英文退日文）",
+            "只翻英文",
+            "只翻日文",
+            "按中文原文重翻（强制）",
+        ])
+        self.lang_combo.setToolTip(
+            "很多游戏把同一份剧本按语种各存一份（Unity 的 resources.assets 里\n"
+            "就是 N 个同名 TextAsset，只有 path_id 不同）。不整理的话：官方中文\n"
+            "被当原文重翻、同一句翻 3~5 遍——实测某个游戏 73476 条里只有 1/5 需要翻。\n\n"
+            "自动：游戏自带简体或繁体中文 → 直接告诉你不用翻了，不再乱动机翻；\n"
+            "否则只翻英文版，没有英文版才退日文版，其他语种一律不管。")
+        oc.addWidget(QLabel("源语言"), 5, 0)
+        oc.addWidget(self.lang_combo, 5, 1)
+
+        self.lang_force_check = QCheckBox("自带中文也要重翻")
+        self.lang_force_check.setToolTip(
+            "默认检测到游戏自带官方中文就停下并提示，不浪费你的时间和额度。\n"
+            "只有你觉得官中质量不行、想用自己的模型重做一版时才勾这个。")
+        oc.addWidget(self.lang_force_check, 6, 0, 1, 2)
 
         c3.body.addLayout(oc)
         root.addWidget(c3)
@@ -868,6 +892,21 @@ class MainWindow(QMainWindow):
                 self.key_edit.setText(key)
             else:
                 self._autodetect_gateway()
+        elif idx == 2:
+            # 本机 Ollama：地址固定走 `ollama:` 前缀（Backend 认这个前缀就
+            # 走 /api/chat，能关思考、能拿 tok/s 统计），不需要 key。
+            self.base_edit.setEnabled(True)
+            self.base_edit.setPlaceholderText("ollama:（默认本机 11434；"
+                                              "也可 ollama:http://host:port）")
+            self.key_edit.setEnabled(False)
+            self.key_edit.clear()
+            self.key_edit.setPlaceholderText("本机模型不需要 key")
+            if idx in self._src_cfg:
+                base, _ = self._src_cfg[idx]
+                self.base_edit.setText(base)
+            else:
+                self.base_edit.setText("ollama:")
+            self._fill_local_models()
         else:
             self.base_edit.setEnabled(True)
             self.key_edit.setEnabled(True)
@@ -884,6 +923,30 @@ class MainWindow(QMainWindow):
                 self.model_combo.clear()
                 self.model_combo.setCurrentText("")
                 self._models_owner = "custom"
+
+    def _fill_local_models(self):
+        """把本机 ollama 的模型填进下拉。
+
+        失败时给出可操作的提示（服务没起 / 没导入模型），而不是留个空下拉
+        让人猜 —— 这条路径的失败原因几乎只有这两种。
+        """
+        try:
+            from core import ollama as ol
+            host = ol.host_of(self.base_edit.text())
+            models = ol.list_models(host)
+        except Exception as e:
+            models = []
+            self.log(f"[本机] 读模型列表失败: {e}")
+        if not models:
+            self.model_combo.clear()
+            self._models_owner = "local"
+            self.log(f"[本机] 没读到模型。检查：\n"
+                     f"       ① 服务是否在跑：systemctl --user status ollama\n"
+                     f"       ② 有没有导入模型：ollama list\n"
+                     f"       ③ 地址是否正确（当前 {self.base_edit.text() or 'ollama:'}）")
+            return
+        self._apply_models(models, owner="local")
+        self.log(f"[本机] {len(models)} 个模型：{', '.join(models[:6])}")
 
     def _fill_models_from_vault(self, why: str = ""):
         """用 DSH vault 里的 WorkBuddy 账号拉模型目录填进下拉。
@@ -917,8 +980,14 @@ class MainWindow(QMainWindow):
             self.model_combo.setCurrentText(cur)
             return
         # deepseek-v4.1-flash 实测 1.6 秒/4 句；hy4free 免费但极慢（4 句 79 秒）
-        for pref in ("deepseek-v4.1-flash", "deepseek-v4-flash",
-                     "fast-model", "hy4std", "auto"):
+        prefs = ("deepseek-v4.1-flash", "deepseek-v4-flash",
+                 "fast-model", "hy4std", "auto")
+        if owner == "local":
+            # 本机模型优先挑快的、翻译够用的。gemma4-e2b 实测关思考后 1.4s/5 句，
+            # 质量够（Go back→返回、Settings→设置 都稳）；qwen3-8b 更慢但更准。
+            prefs = ("gemma4-e2b-abl:latest", "gemma4-e4b-abl:latest",
+                     "qwen3-8b-abliterated:latest", "qwen3", "gemma4", "llama")
+        for pref in prefs:
             if pref in models:
                 self.model_combo.setCurrentText(pref)
                 return
@@ -956,6 +1025,9 @@ class MainWindow(QMainWindow):
     def on_probe(self):
         if self.source_combo.currentIndex() == 0:
             self._load_wb_accounts()
+            return
+        if self.source_combo.currentIndex() == 2:
+            self._fill_local_models()
             return
         base = self.base_edit.text().strip()
         if not base:
@@ -1144,6 +1216,7 @@ class MainWindow(QMainWindow):
             model=model,
             key=self.key_edit.text().strip(),
             wb=True if base.startswith("workbuddy:") else None,
+            local=base.startswith("ollama:") or "11434" in base,
         )
         if not self._preflight(backend):
             return
@@ -1298,6 +1371,11 @@ class MainWindow(QMainWindow):
             backend.max_tokens = old
 
     # ------------------------------------------------------------ 运行
+    def _lang_source(self) -> str:
+        """下拉选择 → langpick 的 source 代号。"""
+        return {0: "auto", 1: "en", 2: "ja", 3: "zh"}.get(
+            self.lang_combo.currentIndex(), "auto")
+
     def on_start(self):
         if self.thread is not None and self.thread.isRunning():
             # P0-04：上一轮线程还没收干净就新建，旧 QThread 的引用会被覆盖
@@ -1323,6 +1401,7 @@ class MainWindow(QMainWindow):
             model=model,
             key=self.key_edit.text().strip(),
             wb=True if base.startswith("workbuddy:") else None,
+            local=base.startswith("ollama:") or "11434" in base,
         )
         # 开跑前先确认端点活着：填错地址时立刻报错，而不是跑一分钟后
         # 在日志里刷几千条「未成功」。
@@ -1350,6 +1429,9 @@ class MainWindow(QMainWindow):
             # GUI 里不开自检：自检要占住一个游戏窗口 45 秒，从界面跑很怪。
             # 要查问题用 CLI 的 --unity-verify。
             unity_verify=False,
+            lang_arrange=True,
+            lang_source=self._lang_source(),
+            lang_force=self.lang_force_check.isChecked(),
         )
 
         # 开跑就把这个游戏收进游戏库：反正都要翻，之后回来补漏、
@@ -1506,7 +1588,13 @@ class MainWindow(QMainWindow):
         self.log(summary)
         if result.json_path:
             self.log(f"提取结果: {result.json_path}")
-        if ok:
+        if ok and getattr(result, "skip_reason", ""):
+            # 自带官方中文：这不是「完成」，明说是「不用翻」，
+            # 否则一个什么都没做的任务也弹 ✅ 会让人以为白等了。
+            self.info.setText(self.info.text() +
+                              f"\n\n💡 无需汉化\n{result.skip_reason}")
+            self._notify_ok()
+        elif ok:
             # P2-4：summary() 返回空串时 splitlines()[0] 会 IndexError，
             # 异常穿出槽函数直接把主线程带崩。
             lines = summary.splitlines()

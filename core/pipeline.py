@@ -27,6 +27,12 @@ from .llm import Backend, Translator
 
 STEPS = ["detect", "prepare", "extract", "glossary", "translate", "apply", "finalize"]
 
+#: 语种代号 → 中文名（结论里用）
+LANG_LABEL = {
+    "zh": "中文", "ja": "日文", "en": "英文", "es": "西班牙文",
+    "ko": "韩文", "ru": "俄文", "th": "泰文",
+}
+
 
 
 @dataclass
@@ -97,6 +103,21 @@ class PipelineOptions:
     # 装完 BepInEx 后启动游戏一次做自检（约 45 秒）
     unity_verify: bool = False
 
+    # ---- 语种整理 ----
+    # 多语言游戏会把同一份剧本按语种各存一份资源（Unity 的 resources.assets
+    # 里就是 N 个同名 TextAsset）。不整理的话：官方中文被当原文重翻、
+    # 同一句翻 3~5 遍。实测 Lifeguard Holic 73476 条里只有 1/5 需要翻。
+    #
+    # 策略（按使用者口径）：自带中文（简繁都算）→ 告知并跳过；否则优先
+    # 只翻英文，没英文退日文，其他语言不管。
+    lang_arrange: bool = True
+    # 源语言：auto（自带中文跳过 / en → ja）/ en / ja / zh（强制按中文原文重翻）
+    lang_source: str = "auto"
+    # 自带中文也强行重翻（对官中不满意时才开）
+    lang_force: bool = False
+    # 完全不做语种整理，所有条目都当原文翻（排障用）
+    lang_keep_all: bool = False
+
 
 @dataclass
 class PipelineResult:
@@ -122,6 +143,12 @@ class PipelineResult:
     gf_used: int = 0
     # 繁转简清洗了几条
     simplified: int = 0
+    # 语种整理：判定出的源语言 / 游戏是否自带中文 / 丢弃的其他语言副本数
+    lang_source: str = ""
+    has_chinese: bool = False
+    lang_dropped: int = 0
+    # 非空 = 这一趟不该继续（自带中文，无需汉化）
+    skip_reason: str = ""
     # 术语表统计（自动生成时才有意义）
     glossary_terms: int = 0
     glossary_added: int = 0
@@ -139,6 +166,10 @@ class PipelineResult:
     runtime_verified: str = ""     # "" / "ok" / 具体问题
 
     def summary(self) -> str:
+        # 自带中文这种情况不是失败，得排在 ok 判断之前 ——
+        # 否则「无需汉化」会被打成「失败：」（error 是空的，读起来更莫名其妙）。
+        if self.skip_reason:
+            return self.skip_reason
         if not self.ok:
             return f"失败：{self.error}"
         lines = [
@@ -156,6 +187,13 @@ class PipelineResult:
             lines.append(f"谷歌翻译兜底 {self.gf_used} 句")
         if self.simplified:
             lines.append(f"繁转简清洗 {self.simplified} 条")
+        if self.has_chinese and not self.skip_reason:
+            lines.append("游戏自带中文（已按设置强行重翻）")
+        if self.lang_dropped:
+            # lang_source 有值说明各剧本语种统一；空说明逐剧本挑（看 note）
+            tail = (f"（只翻{LANG_LABEL.get(self.lang_source, self.lang_source)}版）"
+                    if self.lang_source else "（各剧本独立挑源语言）")
+            lines.append(f"跳过 {self.lang_dropped} 条其他语言副本" + tail)
         if self.glossary_terms:
             lines.append(f"术语表 {self.glossary_terms} 条"
                          + (f"（新增 {self.glossary_added}）" if self.glossary_added else ""))
@@ -296,6 +334,31 @@ class Pipeline:
                 # 幂等由适配器保证：RPG Maker 从 _bak_data 原始快照读，
                 # Ren'Py 每次整目录重建 tl/chinese。这里不需要逐行猜语言
                 # （「残念」「当然」这类纯汉字日文词字形上和中文无法区分）。
+                # 语种整理：把游戏自带的其他语言副本剔掉，只留一套源语言；
+                # 自带官方中文就整个跳过，别拿机翻去糟蹋好东西。
+                # 放在 extract 之后、glossary 之前 —— 术语统计和翻译都只看
+                # 筛过的条目，否则同一句被数好几遍、频次全错。
+                if self.opts.lang_arrange and not self.opts.lang_keep_all:
+                    try:
+                        self._step_langpick(r)
+                    except Exception as e:
+                        # 语种判定只是优化，判不出来也得能继续翻
+                        msg = f"语种整理失败（不影响翻译，按原样处理）: {e}"
+                        self.log("[语种] " + msg)
+                        r.warnings.append(msg)
+                else:
+                    self.log("[语种] 已按设置跳过语种整理")
+
+                if r.skip_reason:
+                    # 自带中文：把话说明白然后整体停下，不进术语/翻译
+                    self.log("[语种] " + r.skip_reason)
+                    r.ok = True
+                    r.elapsed = time.time() - t0
+                    return r
+
+                # 统计必须放在语种整理**之后** —— 否则 r.extracted 是整理前的
+                # 条数，跟 self.items 对不上（GUI 显示「提取 73476」实际只翻 36828）。
+                # 但 lang_arrange=False 时也要有值，所以统一在这里算一次。
                 r.extracted = len(self.items)
                 r.unique = len({i["src"] for i in self.items})
                 self._dump_json()
@@ -431,6 +494,45 @@ class Pipeline:
             self.log("  → 没能识别。已知线索：")
             for e in self.det.evidence:
                 self.log(f"    · {e}")
+
+    def _step_langpick(self, r: PipelineResult) -> None:
+        """剔掉游戏自带的其他语言副本，只留一套源语言。
+
+        判不出来（单语种游戏 / 结构对不上）就原样放行，绝不因为这一步失败
+        而中断汉化。自带官方中文时把 `skip_reason` 填上，`run()` 据此整体停下。
+        """
+        from . import langpick
+
+        self.log("[语种] 分析文本里的语言版本…")
+        lp, kept = langpick.plan(
+            self.items,
+            source=self.opts.lang_source or "auto",
+            force=self.opts.lang_force,
+        )
+        r.lang_source = lp.source
+        r.has_chinese = lp.has_chinese
+        r.lang_dropped = lp.dropped
+
+        # 语种分布（让用户看见判定依据，而不是只信一个结论）
+        for line in langpick.summarize(lp).split("；"):
+            self.log("  " + line)
+
+        if lp.should_skip:
+            r.skip_reason = lp.note
+            self.items = []
+            r.extracted = 0
+            r.unique = 0
+            return
+
+        if lp.dropped:
+            self.log(f"[语种] {lp.note}")
+            self.log(f"[语种] 丢弃 {lp.dropped} 条其他语言副本，"
+                     f"待翻 {len(kept)} 条（原 {len(self.items)} 条，"
+                     f"省下 {lp.dropped / max(1, len(self.items)):.0%}）")
+        else:
+            self.log(f"[语种] {lp.note}")
+        self.items = kept
+        r.extracted = len(kept)
 
     def _step_glossary(self):
         """从已提取的台词里生成术语表，写回 self.opts.glossary。
