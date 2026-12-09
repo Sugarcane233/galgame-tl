@@ -985,23 +985,94 @@ class RPGMakerAdapter(EngineAdapter):
             key = json.loads((ddir / "System.json").read_text(encoding="utf-8")).get("encryptionKey") or ""
         except Exception:
             key = ""
-        if key and list(ddir.parent.rglob("*.rpgmvp"))[:1]:
-            log(f"  检测到加密资源，正在解密（key={key[:4]}…）")
-            self._decode(root, ddir, key[:16], log)
+        has_enc = any(next(ddir.parent.rglob(f"*{e}"), None)
+                      for e in (".rpgmvp", ".rpgmvo", ".rpgmvm"))
+        if key and has_enc:
+            log(f"  检测到加密资源，正在解密（key={key[:8]}…）")
+            self._decode(root, ddir, key, log)
 
     @staticmethod
-    def _xor(buf: bytes, key: str) -> bytes:
-        kb = key.encode()
-        n = len(kb)
-        return bytes(b ^ kb[i % n] for i, b in enumerate(buf))
+    def _key_bytes(key: str) -> bytes:
+        """把 `encryptionKey` 字符串换成真正的 16 字节 XOR 密钥。
+
+        RPG Maker MV 的 `System.json` 里 `encryptionKey` 是 **32 位十六进制
+        字符串**，写成字面量是为了方便人看；引擎运行时用
+        `Crypto.decrypt` 时先 `hex → bytes`，拿到的是 16 字节，再对这 16
+        字节做循环 XOR。
+
+        旧代码直接 `key[:16].encode()` 拿 ASCII 字节当密钥，等于用一个
+        完全错的密钥去解：每个文件都在 `probe` 处校验失败，日志刷满
+        「解密后不像是 .png，跳过」，一个文件也没解出来，整个游戏的可视
+        资源全被跳过（文本提取照常，但立绘背景全是空的）。实测 Succum 053
+        的 2963 个 .rpgmvp 无一命中。
+
+        兼容性：有些汉化/改包工具会把 key 直接写成 16 字节的原始串（不是
+        hex）。所以先尝试按 hex 解析，长度正好 16 才用；否则退回取前 16 个
+        字符的字节，保持旧行为不至于更坏。
+        """
+        s = (key or "").strip()
+        if len(s) == 32:
+            try:
+                b = bytes.fromhex(s)
+                if len(b) == 16:
+                    return b
+            except ValueError:
+                pass
+        # 非常规：可能是 16 位长度的裸字符串，也可能是别家工具的变体
+        b = s.encode("utf-8", "ignore")
+        return (b + b"\x00" * 16)[:16]
+
+    HEADER = 16                     # 引擎 `Decrypter._headerlength`
+    # `Decrypter.SIGNATURE` = "5250474d56000000" → 8 字节：RPGMV + 3 个 NUL。
+    # 别写成 4 个 NUL（9 字节）：整个 16 字节头会错位 1 字节，解出来的
+    # 文件头看着像 PNG 但 IHDR 宽度是天文数字，PIL 直接打不开。
+    SIG = b"RPGMV\x00\x00\x00"
+
+    @classmethod
+    def _decrypt_body(cls, body: bytes, kb: bytes) -> bytes:
+        """按引擎原算法解密：**只异或前 16 字节，其余原样**。
+
+        这跟网上流传的「循环 XOR 整个文件」不是一回事。看 `rpg_core.js`：
+
+            arrayBuffer = this.cutArrayHeader(arrayBuffer, Decrypter._headerlength);
+            for (i = 0; i < this._headerlength; i++) {
+                byteArray[i] = byteArray[i] ^ parseInt(Decrypter._encryptionKey[i], 16);
+            }
+
+        循环上界是 `_headerlength`（16），不是文件长度 —— 只有开头 16 字节
+        被异或，后面的 PNG 数据块/CgBI 是明文。我上一版按「整文件循环 XOR」
+        写，结果是文件头对了、像素数据全毁，PIL 打不开，实测 25 个样本
+        0 个有效。
+
+        另外 key 也不是 ASCII：`readEncryptionkey` 里
+        `encryptionKey.split(/(.{2})/)` 把 32 位 hex 串切成 16 个两位字符串，
+        再 `parseInt(x, 16)`。所以是 16 字节二进制，不是 16 个字符的 ASCII。
+        """
+        b = bytearray(body)
+        n = min(len(b), len(kb), cls.HEADER)
+        for i in range(n):
+            b[i] ^= kb[i]
+        return bytes(b)
 
     def _decode(self, root: Path, ddir: Path, key: str, log) -> int:
+        kb = self._key_bytes(key)
         cnt = 0
+        # 各格式的「解密后开头长什么样」。判据要够紧：16 字节的 XOR 探针
+        # 撞上巧合的概率不低（尤其 m4a 原来只判 `\x00\x00\x00`，任何 key
+        # 都能过），一旦误判就会把错的字节写进 .png 并把原件改名，游戏
+        # 直接白图。所以 PNG 连 IHDR 一起校验，OGG 校验版本字节，M4A 校验
+        # `ftyp` box。
         for ext, newext in ((".rpgmvp", ".png"), (".rpgmvo", ".ogg"), (".rpgmvm", ".m4a")):
             for p in ddir.parent.rglob(f"*{ext}"):
                 if Path(str(p) + ".bak").exists():
                     continue
                 raw = p.read_bytes()
+                # 头部魔数校验（引擎 `decryptArrayBuffer` 第一步就是比对
+                # SIGNATURE + VER + REMAIN）。不是这个头说明文件本来就没
+                # 加密（有些工具只把扩展名改了），别去动它。
+                if not raw.startswith(self.SIG):
+                    log(f"  · {p.name} 头部不是 RPGMV 加密头，跳过")
+                    continue
                 # 头是 16 字节（magic 8 + 版本/长度 8），去掉头之后必须有内容。
                 # 旧写 `len(raw) <= 32` 与 `raw[16:]` 两个口径不一致：长度
                 # 17~32 的文件会被当成「非空」解密，产生 1~16 字节的垃圾
@@ -1010,19 +1081,36 @@ class RPGMakerAdapter(EngineAdapter):
                     continue
                 body = raw[16:]
                 out = p.with_suffix(newext)
-                # 解密结果必须能认出格式，否则 key 错 / 文件本来不是加密资源。
-                # 校验失败就跳过，**绝不 rename 原件**（否则游戏彻底坏掉）。
-                probe = self._xor(body[:16], key)
-                expect = {".png": b"\x89PNG", ".ogg": b"OggS", ".m4a": b"\x00\x00\x00"}[newext]
-                if not probe.startswith(expect):
+                # 同目录已经有未加密的同名文件：多半是上次解了一半，或者
+                # 游戏自带一份明文。**不覆盖**，只记一条，避免毁掉原件。
+                if out.exists():
+                    log(f"  · {out.name} 已存在，跳过解密（保留原文件）")
+                    continue
+                probe = self._decrypt_body(body[:64], kb)
+                if not self._looks_like(probe, newext):
                     log(f"  ! {p.name} 解密后不像是 {newext}，跳过（key 可能不对）")
                     continue
-                out.write_bytes(self._xor(body, key))
+                out.write_bytes(self._decrypt_body(body, kb))
                 p.rename(Path(str(p) + ".bak"))
                 cnt += 1
         if cnt:
             log(f"  解密 {cnt} 个资源文件")
         return cnt
+
+    @staticmethod
+    def _looks_like(head: bytes, newext: str) -> bool:
+        """解密后开头是否真的是这个格式（32 字节样本）。"""
+        if newext == ".png":
+            # \x89PNG\r\n\x1a\n + 4 字节长度 + "IHDR"
+            return (head[:8] == b"\x89PNG\r\n\x1a\n"
+                    and head[12:16] == b"IHDR")
+        if newext == ".ogg":
+            # "OggS" + version 0 + header_type
+            return head[:4] == b"OggS" and head[4:5] == b"\x00"
+        if newext == ".m4a":
+            # MP4/M4A：4 字节 box 长度 + "ftyp"
+            return head[4:8] == b"ftyp"
+        return True
 
     def source_dir(self, root: Path) -> Path:
         """提取时永远读这个目录。
