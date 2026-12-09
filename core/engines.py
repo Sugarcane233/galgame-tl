@@ -979,17 +979,85 @@ class RPGMakerAdapter(EngineAdapter):
                 return p.parent
         raise RuntimeError("找不到 data/System.json")
 
+    SYSTEM_ENC_FLAGS = ("hasEncryptedImages", "hasEncryptedAudio")
+
+    def _sync_enc_flags(self, ddir: Path, log) -> None:
+        """让 System.json 的加密开关和磁盘上的真实文件状态一致。
+
+        prepare() 解密完要关开关；apply() 里 `_bak_data` 快照会把
+        System.json 整个覆盖回去（快照是在关开关**之前**建的，里面还是
+        true），所以回填之后**必须再关一次**，否则游戏又变回黑屏。
+
+        这条是实机踩出来的：第一版只在 prepare 里关，跑完 translate+apply
+        之后 System.json 被快照覆盖，游戏照样 Failed to load。
+        """
+        sysjson = ddir / "System.json"
+        if not sysjson.exists():
+            return
+        try:
+            meta = json.loads(sysjson.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        flag_of = {"hasEncryptedImages": (".rpgmvp",),
+                   "hasEncryptedAudio": (".rpgmvo", ".rpgmvm")}
+        changed, kept = [], []
+        for k in self.SYSTEM_ENC_FLAGS:
+            if not meta.get(k):
+                continue
+            left = sum(1 for e in flag_of[k]
+                       for q in ddir.parent.rglob(f"*{e}")
+                       if not Path(str(q) + ".bak").exists())
+            if left:
+                kept.append(f"{k}（还剩 {left} 个未解密）")
+            else:
+                meta[k] = False
+                changed.append(k)
+        if kept:
+            log(f"  · 保留 {'; '.join(kept)}，避免引擎读不到这些文件")
+        if changed:
+            sysjson.write_text(
+                json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8")
+            log(f"  已关闭 {', '.join(changed)}（否则引擎仍去请求 .rpgmvp）")
+
+
     def prepare(self, root: Path, log) -> None:
         ddir = self._data_dir(root)
+        sysjson = ddir / "System.json"
         try:
-            key = json.loads((ddir / "System.json").read_text(encoding="utf-8")).get("encryptionKey") or ""
+            meta = json.loads(sysjson.read_text(encoding="utf-8"))
         except Exception:
-            key = ""
+            meta = {}
+        key = meta.get("encryptionKey") or ""
         has_enc = any(next(ddir.parent.rglob(f"*{e}"), None)
                       for e in (".rpgmvp", ".rpgmvo", ".rpgmvm"))
-        if key and has_enc:
-            log(f"  检测到加密资源，正在解密（key={key[:8]}…）")
-            self._decode(root, ddir, key, log)
+        if not (key and has_enc):
+            # 没有待解的加密件了，但 System.json 可能还挂着 true：
+            # 上一轮解完没来得及关开关就被中断、或者用户手工删掉了 .rpgmvp。
+            # 这种情况下引擎照样去请求 .rpgmvp → 黑屏。所以无论有没有活干，
+            # 都同步一次开关状态。
+            self._sync_enc_flags(ddir, log)
+            return
+        log(f"  检测到加密资源，正在解密（key={key[:8]}…）")
+        n = self._decode(root, ddir, key, log)
+        if not n:
+            return
+        # **解完必须把引擎的加密开关关掉。**
+        #
+        # `rpg_managers.js:147` 里：
+        #     Decrypter.hasEncryptedImages = !!object.hasEncryptedImages;
+        # 为 true 时 `Bitmap` 走 `decryptImg()`，而它第一步就把
+        # `img/system/IconSet.png` 改写成 `img/system/IconSet.rpgmvp` 再去
+        # 请求。我们把 .rpgmvp 改名成 .bak 之后那个文件已经不存在 ——
+        # 游戏直接黑屏报 `Failed to load: img/system/IconSet.png`。
+        #
+        # 这不是小概率：**只要解密成功就必然触发**。之前没暴露是因为
+        # 旧算法一个文件都解不出来（全都跳过），.rpgmvp 原地不动，引擎
+        # 照旧读加密件，反而"能跑"—— 一个把 bug 掩盖成"能跑"的恶性循环。
+        #
+        # 只关掉真正解出来的那类开关：纯文本加密但资源是明文的游戏，
+        # 把 hasEncryptedImages 关了会让它读不到 .rpgmvp。
+        self._sync_enc_flags(ddir, log)
 
     @staticmethod
     def _key_bytes(key: str) -> bytes:
@@ -1466,6 +1534,10 @@ class RPGMakerAdapter(EngineAdapter):
                           encoding="utf-8")
         log(f"  回填 {n} 条 → {len(per_file)} 个文件")
         qn = self._apply_quests(ddir, items, log)
+        # 快照重建会把 System.json 恢复成「加密开关 = true」的旧状态，
+        # 而磁盘上 .rpgmvp 已经改名成 .bak —— 引擎会去请求不存在的文件，
+        # 游戏黑屏。回填完成后重新同步一次。
+        self._sync_enc_flags(ddir, log)
         return n + qn
 
     def finalize(self, root: Path, log) -> None:
